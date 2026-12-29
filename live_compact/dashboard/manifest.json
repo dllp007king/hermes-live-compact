@@ -1,0 +1,11 @@
+{
+  "name": "live_compact",
+  "label": "Live Compact",
+  "description": "四层上下文压缩引擎面板：实时统计、Freeze/禁用开关、阈值参数配置与归档原文回读",
+  "icon": "Layers",
+  "version": "0.2.0",
+  "tab": { "path": "/live-compact", "position": "end", "hidden": false },
+  "slots": [],
+  "entry": "dist/index.js",
+  "api": "plugin_api.py"
+}

@@ -1,0 +1,114 @@
+# ==============================================================================
+# live_compact — Hermes 上下文引擎配置示例
+#
+# 用法：
+#   本文件展示的是 Hermes config.yaml 中的顶层 `context:` 片段（以及与插件相关的注释）。
+#   请把需要的部分合并进 $HERMES_HOME/config.yaml（默认 ~/.hermes/config.yaml），
+#   如果你的 config.yaml 已经有 `context:` 块，请合并键，不要重复写两个顶层 `context:`。
+#   修改 config.yaml 后必须重启 Hermes（CLI 重开 / gateway 重启）才会生效。
+#
+# 注意：下面的细粒度默认值与 engine.py 中 DEFAULTS 字典（共 34 个键）100% 对齐。
+# 代码只合并 `k in DEFAULTS` 的配置键；未在 DEFAULTS 中的键（例如 `shadow_root` 别名）
+# 写在 YAML 里会被静默忽略。
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 插件加载前置提醒（位于 config.yaml 的 `plugins:` 块，不在 `context:` 下）：
+#   1. 确保 `live_compact` 不在 `plugins.disabled` 列表里——否则一票否决并回退到 compressor。
+#   2. 不需要把 `live_compact` 加进 `plugins.enabled`——目录通道只要 `context.engine` 指到它就会激活。
+#   3. 如果希望模型能调用内置工具 `live_compact_context`，确保 `enabled_toolsets` 为 None（不限制）
+#      或列表里包含 `"context_engine"`（`platform_toolsets` 同理，例如 telegram: [] 会禁掉它）。
+#
+# 示例（供参考，按需合并到 plugins 配置）：
+# plugins:
+#   disabled: []
+# enabled_toolsets: null
+# ------------------------------------------------------------------------------
+
+context:
+  # 指定使用哪个上下文引擎：
+  #   - "live_compact"：本插件（注意！必须匹配目录名，用下划线 "_"，不是 "live-compact"）
+  #   - "compressor"  ：Hermes 官方内置压缩器（回滚时改回这个值，或删掉 engine 行，重启即 100% 恢复）
+  engine: "live_compact"
+
+  # ----------------------------------------------------------------------------
+  # live_compact 自身细粒度配置的来源与优先级（以 engine.py 实际代码为准）：
+  #   优先级（高 -> 低）：构造函数显式 config 字典 > config.yaml > LC_* 环境变量 > DEFAULTS
+  #   （Hermes 目录插件通常无参构造，显式 config 字典为空；_load_hermes_file_config 在
+  #     on_session_start 时才执行，晚于 __init__ 里读取的 LC_*，因此同一键在 config.yaml
+  #     里的值会覆盖 LC_* 环境变量。）
+  #
+  # 来源一：LC_* 环境变量（代码只硬编码识别以下 8 个，不存在通用的 LC_<键名> 自动映射）：
+  #   LC_ENABLED            -> enabled（bool：1/true/yes/on 为真，0/false/no/off 为假）
+  #   LC_SHADOW_DIR         -> shadow_dir（非空字符串；优先于 LC_SHADOW_ROOT）
+  #   LC_SHADOW_ROOT        -> shadow_dir（当 LC_SHADOW_DIR 未设置/为空时作为备选）
+  #   LC_KEEP_ROUNDS        -> keep_rounds（int，>=0）
+  #   LC_L2_MIN_TOKENS      -> l2_min_tokens（int，>=0）
+  #   LC_MIN_TOKENS         -> 同时覆盖 l2_min_tokens 和 l2_turn_end_min_tokens（int，>=0；
+  #                            注意：它不是 L1 的 ingress_min_tokens！且在 LC_L2_MIN_TOKENS 之后处理）
+  #   LC_KEEP_ROUND_TOKENS  -> keep_round_tokens（int，>=0）
+  #   LC_ENGINE_MODE        -> engine_mode（非空字符串，"cloud" 或 "local"）
+  #
+  # 来源二：Hermes config.yaml（on_session_start -> _load_hermes_file_config 读取）：
+  #   1. 优先读取 `context.live_compact:` 字典块；
+  #   2. 若 `context.live_compact` 不是字典，回退尝试顶层 `live_compact:` 字典块；
+  #   3. 仅合并 `k in DEFAULTS` 且不在构造函数显式 config 字典中的键（值原样使用，不做类型强转）。
+  #
+  # 下面给出全部 34 个默认配置键（全部注释掉，保持引擎内置默认）。
+  # 需要修改哪一项，就把对应行开头的 `# ` 去掉，并放在 context: -> live_compact: 下。
+  # ------------------------------------------------------------------------------
+
+  # live_compact:
+  #
+  # --- 通用（5 个键）---
+  # enabled: true                 # bool，总开关：false 时关闭请求级 L1/L2/L3 投影（不影响 L4 should_compress/compress）
+  # engine_mode: "cloud"          # str，"cloud"（默认）或 "local"；local 或 l2_cross_user=false 时 L2 不跨最后一条用户消息
+  # context_length_default: 200000 # int，模型窗口未知时的兜底上下文窗口 token 数（用于计算 L4 默认 threshold_tokens）
+  # shadow_dir: ""                # str，Shadow 归档根目录；空字符串 = $HERMES_HOME/compaction-spine/shadow
+  # shadow_max_mb: 256            # int，Shadow 归档容量上限（MB，代码下限 max(8, v)），超出后优先淘汰最旧的 raw-*、cut-*
+  #
+  # --- L1 入站无损归档（8 个键）---
+  # ingress_offload: true         # bool，开启 L1：工具结果入站时按阈值归档为预览卡片（原文落盘 + SHA-256 校验）
+  # ingress_preview_tokens: 650   # int，L1 预览卡片的 token 预算（代码下限 max(100, v)）
+  # ingress_large_chars: 200000   # int，len(text) > 该字符数视为超大输出并跳过 token 阈值直接归档（下限 max(1, v)）
+  # ingress_min_tokens: 0         # int，>0 时对非超大输出的归档 threshold 取 max(threshold, v)（无对应 LC_ 变量！）
+  # read_tools:                   # list[str]，read 类工具名单（不区分大小写）；阈值硬编码 12000 token（须严格 > 12000）
+  #   - "read"
+  #   - "read_file"
+  #   - "view"
+  #   - "fs_read"
+  # exclude_tools:                # list[str]，永不归档的工具名单（不区分大小写）
+  #   - "live_compact_context"
+  #   - "edit"
+  #   - "write"
+  #   - "todo_write"
+  # rewrite_over_cache_ratio: 4.0 # float，Penro 缓存经济学：缓存重写代价系数（影响普通工具约 1,300~12,000 token 动态阈值）
+  # output_over_cache_ratio: 15.0 # float，Penro 缓存经济学：输出代价系数（同时影响 L1 动态阈值与 L3 的 c_fix）
+  #                               # 注：非 read 的报错结果阈值为 max(8000, 动态阈值)；非超大输出须 total_tok > threshold 才归档
+  #
+  # --- L2 本地确定性小切（11 个键；零模型调用，正则生成 Spine extract. 卡片，KEEP 预算内置 7000 字符）---
+  # local_cut: true               # bool，开启 L2 本地小切（只切完整闭合的工具轮单元）
+  # l2_min_tokens: 48000          # int，触发轮中修剪的 token 阈值（total_tok >= 该值；对应 LC_L2_MIN_TOKENS）
+  # l2_turn_end_min_tokens: 20000 # int，on_turn_complete 后轮末 drain 的触发阈值（total_tok >= 该值；无单独 LC_ 变量）
+  # l2_mid_turn_min_gain: 8000    # int，当 total_tok >= l2_min_tokens 时切割要求的最小净省 token 数
+  # l2_cooldown_calls: 4          # int，轮中（非 drain）修剪冷却间隔（select_context 调用次数，max(0, v)）
+  # keep_rounds: 3                # int，保留最近 N 个完整工具轮原文不切割（对应 LC_KEEP_ROUNDS）
+  # keep_round_tokens: 32000      # int，轮末 drain 连切直到 total_tok <= 该值或 total_tok < l2_min_tokens（对应 LC_KEEP_ROUND_TOKENS）
+  # chunk_min: 1000               # int，非轮中紧急状态（total_tok < l2_min_tokens）下切割的最小净省 token 数
+  # chunk_max: 32000              # int，单次贪心拼接相邻工具轮的最大 token 数（下限 max(256, v)）
+  # l2_cross_user: false          # bool，仅当 engine_mode="cloud" 且设为 true 时允许越过最后一条真实用户消息向左切
+  # big_gate: 650000              # int，total_tok >= big_gate（下限 max(1000, v)）后不再 L2 小切，交给 L4 处理
+  #
+  # --- L3 阶段折叠（7 个键；Penro 缓存经济学，邀请模型在当前轮搭车提交摘要，不额外发 LLM 摘要请求）---
+  # stage_fold: true              # bool，开启 L3 阶段折叠（在当次请求消息末尾临时追加 <live_compact_notice>，不入库）
+  # fold_conservatism: 1.0        # float，折叠保守度系数，乘在 c_fix 上（下限 max(0.0, v)）
+  # rewrite_penalty_ratio: 0.45   # float，折叠点后后缀缓存重写惩罚系数（c_fix = suffix_tokens*ratio + est_card_tok*output_over_cache_ratio*0.08）
+  # min_fold_saving: 12000        # int，普通模式经济门槛下限：saved >= max(min_fold_saving, c_fix * fold_conservatism)
+  # fold_cooldown_calls: 8        # int，折叠邀请基础冷却调用次数；忽略提醒后冷却按 2 倍退避（上限 32 次）
+  # hard_urgent_margin_tokens: 32000 # int，距模型窗口剩余空间 <= 该值时进入 urgent 模式（邀请门槛放宽为 saved >= 2000）
+  # fold_max_chars: 32000         # int，单段折叠摘要的最大字符数（代码下限 max(256, v)）
+  #
+  # --- L4 官方物理窗口兜底（3 个键；should_compress + compress -> stock_compressor()）---
+  # threshold_percent: 0.8        # float，触发 L4 的窗口比例阈值（threshold_tokens 未显式设 >0 时：有效窗口 × 该比例）
+  # threshold_tokens: 0           # int，显式指定触发 L4 的绝对 token 数；> 0 时优先生效，0 表示用 threshold_percent
+  # restore_raw_for_official: true # bool，调官方压缩前把 L1 工具输出还原为原始完整结果（official-<id>.txt 备份也总是写入完整原文）
