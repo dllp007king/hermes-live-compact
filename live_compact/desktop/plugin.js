@@ -561,6 +561,42 @@ const PARAM_GROUPS = [
   },
 ]
 
+// 简介视图只展示这些常用项（其余在「开发者选项」里）
+const SIMPLE_KEYS = new Set([
+  'enabled', 'threshold_percent', 'ingress_offload', 'local_cut', 'stage_fold', 'usable_window_cap'
+])
+
+// 每个参数的展示单位（不是所有项都是 tok）
+const UNIT_BY_KEY = {
+  // tokens
+  threshold_tokens: 'tok', context_length_default: 'tok', ingress_min_tokens: 'tok',
+  ingress_preview_tokens: 'tok', l2_min_tokens: 'tok', l2_turn_end_min_tokens: 'tok',
+  l2_mid_turn_min_gain: 'tok', keep_round_tokens: 'tok', chunk_min: 'tok', chunk_max: 'tok',
+  big_gate: 'tok', usable_window_cap: 'tok', l2_start_floor: 'tok', min_fold_saving: 'tok',
+  fold_relief_min: 'tok', fold_relief_max: 'tok', fold_min_self_pay: 'tok',
+  fold_occupancy_floor: 'tok', fold_occupancy_cap: 'tok', hard_urgent_margin_tokens: 'tok',
+  braking_padding_tokens: 'tok', braking_min_tokens: 'tok', braking_max_tokens: 'tok',
+  urgent_min_relief: 'tok',
+  // 比例（0~1）
+  threshold_percent: '比例', l2_start_ratio: '比例', l2_start_ratio_cap: '比例',
+  fold_occupancy_ratio: '比例', fold_relief_ratio: '比例', fold_relief_cap_ratio: '比例',
+  fold_self_pay_ratio: '比例', braking_max_fraction: '比例',
+  // 倍率/系数
+  rewrite_over_cache_ratio: '×', output_over_cache_ratio: '×', fold_conservatism: '×',
+  rewrite_penalty_ratio: '×', braking_p90_mult: '×',
+  // 其它量纲
+  ingress_large_chars: '字符', fold_max_chars: '字符', shadow_max_mb: 'MB', keep_rounds: '轮',
+  l2_cooldown_calls: '调用', fold_cooldown_calls: '调用', urgent_gap_calls: '调用',
+  urgent_cooldown_calls: '调用', post_fold_gap_calls: '调用'
+}
+
+function paramUnit(f) {
+  if (Object.prototype.hasOwnProperty.call(UNIT_BY_KEY, f.key)) return UNIT_BY_KEY[f.key]
+  if (f.kind === 'int') return 'tok'
+  if (f.kind === 'float') return '×'
+  return ''
+}
+
 const ALL_PARAM_KEYS = ['engine_mode'].concat(PARAM_GROUPS.flatMap(g => g.fields.map(f => f.key)))
 
 function coerceParam(key, raw) {
@@ -1671,6 +1707,7 @@ function ParamsContent({ store, wide }) {
   const [baseline, setBaseline] = useState(() => buildFormFromConfig(s.effectiveConfig))
   const syncedRef = useRef(cfgKey)
   const [localMsg, setLocalMsg] = useState(null)
+  const [paramMode, setParamMode] = useState('simple') // 'simple' 简介 | 'dev' 开发者选项
 
   // 后端有效配置发生变化（例如外部修改或重置热覆盖后）且本地无未保存编辑时自动同步
   useEffect(() => {
@@ -1827,13 +1864,42 @@ function ParamsContent({ store, wide }) {
         onChange: on => setField('engine_mode', on ? 'cloud' : 'local')
       }),
 
-      ...PARAM_GROUPS.map(group =>
-        jsxs('div', {
+      jsxs('div', {
+        className: 'flex items-center gap-1.5 flex-wrap',
+        children: [
+          jsx('span', { className: 'text-xs font-semibold text-foreground', children: '参数视图' }),
+          ...['simple', 'dev'].map(m => jsx('button', {
+            key: m,
+            type: 'button',
+            onClick: () => setParamMode(m),
+            style: {
+              fontSize: 11, padding: '4px 10px', borderRadius: 6, cursor: 'pointer',
+              border: '1px solid var(--dt-border, rgba(127,127,127,0.35))',
+              background: paramMode === m ? 'var(--dt-accent, rgba(127,127,127,0.25))' : 'transparent',
+              color: 'inherit', fontWeight: paramMode === m ? 600 : 400
+            },
+            children: m === 'simple' ? '简介' : '开发者选项'
+          }, m)),
+          jsx('span', {
+            className: 'text-[10px] text-muted-foreground',
+            children: paramMode === 'simple'
+              ? '只显示常用项，其余已折叠'
+              : `全部 ${PARAM_GROUPS.reduce((n, g) => n + g.fields.length, 0)} 项`
+          })
+        ]
+      }),
+
+      ...PARAM_GROUPS.map(group => {
+        const fields = paramMode === 'simple'
+          ? group.fields.filter(f => SIMPLE_KEYS.has(f.key))
+          : group.fields
+        if (!fields.length) return null
+        return jsxs('div', {
           key: group.title,
           className: 'flex flex-col gap-1.5',
           children: [
             jsx('div', { className: 'text-xs font-semibold text-foreground mt-0.5', children: group.title }),
-            ...group.fields.map(f =>
+            ...fields.map(f =>
               (f.kind === 'json' || f.kind === 'str')
                 ? jsx(TextField, {
                     key: f.key,
@@ -1864,13 +1930,13 @@ function ParamsContent({ store, wide }) {
                     min: f.min,
                     max: f.max,
                     step: f.step,
-                    unit: f.key === 'threshold_percent' ? '比例' : 'tok',
+                    unit: paramUnit(f),
                     onChange: v => setField(f.key, v === '' || v === null || v === undefined ? 0 : Number(v))
                   })
             )
           ]
         })
-      ),
+      }),
 
       localMsg
         ? jsx('div', { className: 'text-[11px] text-muted-foreground', children: localMsg })
