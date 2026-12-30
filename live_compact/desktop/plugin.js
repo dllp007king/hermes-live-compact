@@ -207,6 +207,23 @@ function ToggleSwitch(props) {
   })
 }
 
+function TextField(props) {
+  const { label, hint, fieldKey, value, onChange } = props
+  return jsxs('div', { className: 'rounded-md border border-border/70 bg-background/40 px-2.5 py-1.5 flex flex-col gap-1', children: [
+    jsxs('div', { className: 'flex items-center gap-1.5 text-xs text-foreground', children: [
+      jsx('span', { className: 'font-medium', children: label }),
+      fieldKey ? jsx('code', { className: 'text-[10px] text-muted-foreground', children: fieldKey }) : null
+    ]}),
+    hint ? jsx('div', { className: 'text-[10px] text-muted-foreground leading-snug', children: hint }) : null,
+    jsx(Input, {
+      type: 'text',
+      value: value === undefined || value === null ? '' : String(value),
+      style: { width: '100%', fontSize: 12 },
+      onChange: e => onChange(e && e.target ? e.target.value : e)
+    })
+  ]})
+}
+
 function ToggleField(props) {
   const { label, hint, fieldKey, checked, onChange, disabled } = props
   return jsxs('div', {
@@ -384,59 +401,164 @@ function notifyHost(kind, message) {
 /* -------------------------------------------------------------------------- */
 
 const FALLBACK_DEFAULTS = {
-  enabled: true,
-  engine_mode: 'cloud',
-  threshold_percent: 0.8,
-  ingress_offload: true,
-  ingress_preview_tokens: 650,
-  ingress_min_tokens: 0,
-  local_cut: true,
-  l2_min_tokens: 48000,
-  keep_rounds: 3,
-  keep_round_tokens: 32000,
-  chunk_min: 1000,
-  chunk_max: 32000,
-  stage_fold: true,
-  min_fold_saving: 12000,
-  fold_conservatism: 1.0,
-  fold_cooldown_calls: 8
+  "enabled": true,
+  "engine_mode": "cloud",
+  "ingress_offload": true,
+  "ingress_preview_tokens": 650,
+  "ingress_large_chars": 200000,
+  "ingress_min_tokens": 0,
+  "read_tools": ["read", "read_file", "view", "fs_read"],
+  "exclude_tools": ["live_compact_context", "edit", "write", "todo_write"],
+  "rewrite_over_cache_ratio": 4.0,
+  "output_over_cache_ratio": 15.0,
+  "local_cut": true,
+  "l2_min_tokens": 48000,
+  "l2_turn_end_min_tokens": 20000,
+  "l2_mid_turn_min_gain": 8000,
+  "l2_cooldown_calls": 4,
+  "keep_rounds": 3,
+  "keep_round_tokens": 32000,
+  "chunk_min": 1000,
+  "chunk_max": 32000,
+  "l2_cross_user": false,
+  "big_gate": 0,
+  "usable_window_cap": 0,
+  "stage_fold": true,
+  "fold_conservatism": 1.0,
+  "rewrite_penalty_ratio": 0.45,
+  "min_fold_saving": 12000,
+  "fold_cooldown_calls": 8,
+  "hard_urgent_margin_tokens": 0,
+  "urgent_gap_calls": 4,
+  "urgent_min_relief": 256,
+  "braking_p90_mult": 2.0,
+  "braking_padding_tokens": 400,
+  "braking_min_tokens": 12000,
+  "braking_max_tokens": 24000,
+  "braking_max_fraction": 0.35,
+  "l2_start_ratio": 0.3,
+  "l2_start_ratio_cap": 0.55,
+  "l2_start_floor": 48000,
+  "fold_occupancy_floor": 16000,
+  "fold_occupancy_ratio": 0.08,
+  "fold_occupancy_cap": 96000,
+  "fold_relief_ratio": 0.04,
+  "fold_relief_cap_ratio": 0.2,
+  "fold_relief_min": 12000,
+  "fold_relief_max": 32000,
+  "fold_self_pay_ratio": 0.1,
+  "fold_min_self_pay": 4000,
+  "fold_retry": true,
+  "urgent_cooldown_calls": 4,
+  "post_fold_gap_calls": 8,
+  "fold_max_chars": 32000,
+  "threshold_percent": 0.8,
+  "threshold_tokens": 0,
+  "context_length_default": 200000,
+  "shadow_dir": "",
+  "shadow_max_mb": 256,
+  "restore_raw_for_official": true,
 }
 
 const PARAM_GROUPS = [
   {
-    title: '通用与阈值',
+    id: "general",
+    title: "通用与阈值",
+    desc: "L4 与全局设置",
     fields: [
-      { key: 'threshold_percent', kind: 'float', label: '触发压缩阈值比例', min: 0.5, max: 0.95, step: 0.01, hint: '0.5 ~ 0.95，达到窗口该比例触发折叠/压缩（0.8 即 80%）' }
+      {"key": "enabled", "kind": "bool", "label": "启用引擎", "hint": "总开关；关闭后不做任何投影，直接回传原消息。"},
+      {"key": "threshold_percent", "kind": "float", "label": "L4 触发比例", "hint": "占用窗口的阈值比例，用于计算默认 threshold_tokens（默认 0.8）。", "min": 0.5, "max": 0.98, "step": 0.01},
+      {"key": "threshold_tokens", "kind": "int", "label": "L4 绝对阈值", "hint": "显式 token 阈值；>0 时优先于比例。0 = 按比例计算。", "min": 0},
+      {"key": "context_length_default", "kind": "int", "label": "默认窗口长度", "hint": "宿主未报告 context_length 时使用的默认值。", "min": 1000, "step": 1000},
+      {"key": "restore_raw_for_official", "kind": "bool", "label": "L4 前还原原文", "hint": "交给官方压缩器前，把工具输出从 L1 归档还原为完整原文。"},
+      {"key": "shadow_dir", "kind": "str", "label": "归档目录", "hint": "Shadow 归档根目录；留空使用默认 `<HERMES_HOME>/compaction-spine/shadow`。"},
+      {"key": "shadow_max_mb", "kind": "int", "label": "归档容量上限(MB)", "hint": "Shadow 归档目录最大占用；超出后折叠/归档会被拒。", "min": 1},
     ]
   },
   {
-    title: 'L1 · 入站归档',
+    id: "l1",
+    title: "L1 入站归档",
+    desc: "超长工具输出 → 预览卡 + 原文落盘",
     fields: [
-      { key: 'ingress_offload', kind: 'bool', label: '开启 L1 入站归档', hint: '将超大工具原始输出落盘，上下文只保留预览' },
-      { key: 'ingress_min_tokens', kind: 'int', label: 'L1 触发最小 tokens', min: 0, hint: '工具输出超过该 tokens 才做入站归档（0 表示由引擎默认阈值决定）' },
-      { key: 'ingress_preview_tokens', kind: 'int', label: 'L1 保留预览 tokens', min: 0, hint: '归档后上下文中保留的首段预览长度' }
+      {"key": "ingress_offload", "kind": "bool", "label": "L1 入站归档", "hint": "把超长工具输出替换为预览卡，原文落盘（可 read 回读）。"},
+      {"key": "ingress_min_tokens", "kind": "int", "label": "L1 最小归档阈值", "hint": "输出的估算 token 小于该值不归档（0 = 用动态阈值）。", "min": 0, "step": 100},
+      {"key": "ingress_preview_tokens", "kind": "int", "label": "预览卡预算(token)", "hint": "预览卡保留的 token 预算（默认 650）。", "min": 100, "step": 50},
+      {"key": "ingress_large_chars", "kind": "int", "label": "超大输出阈值(字符)", "hint": "超过该字符数视为超大输出直接走归档。", "min": 1000, "step": 1000},
+      {"key": "read_tools", "kind": "json", "label": "read 类工具名单", "hint": "JSON 字符串数组；这些工具的输出按“可重读”处理（更高的归档门槛）。"},
+      {"key": "exclude_tools", "kind": "json", "label": "排除工具名单", "hint": "JSON 字符串数组；这些工具的调用/输出不参与归档与折叠。"},
     ]
   },
   {
-    title: 'L2 · 本地小切',
+    id: "econ",
+    title: "缓存经济学系数",
+    desc: "L1 阈值 / L3 c_fix 共用",
     fields: [
-      { key: 'local_cut', kind: 'bool', label: '开启 L2 本地小切', hint: '对早期已完成轮次做确定性正则裁剪' },
-      { key: 'l2_min_tokens', kind: 'int', label: 'L2 触发最小 tokens', min: 0, hint: '上下文达到该规模后才启动 L2 裁剪' },
-      { key: 'keep_rounds', kind: 'int', label: '保留最近轮数', min: 0, hint: '最近 N 轮对话保持原样不裁切' },
-      { key: 'keep_round_tokens', kind: 'int', label: '保留轮次最大 tokens', min: 0, hint: '受保护最近轮次的 tokens 预算' },
-      { key: 'chunk_min', kind: 'int', label: '单块最小 tokens', min: 100, hint: '一次小切分块的最小规模' },
-      { key: 'chunk_max', kind: 'int', label: '单块最大 tokens', min: 500, hint: '一次小切分块的最大规模' }
+      {"key": "rewrite_over_cache_ratio", "kind": "float", "label": "重写/缓存比", "hint": "L1 动态阈值公式里的重写成本系数（k_rt）。", "min": 0.0, "max": 20.0, "step": 0.5},
+      {"key": "output_over_cache_ratio", "kind": "float", "label": "输出/缓存比", "hint": "L1 阈值与 L3 c_fix 里的输出成本系数。", "min": 0.0, "max": 50.0, "step": 0.5},
     ]
   },
   {
-    title: 'L3 · 阶段折叠',
+    id: "l2",
+    title: "L2 本地确定性小切",
+    desc: "零模型调用，规则卡片",
     fields: [
-      { key: 'stage_fold', kind: 'bool', label: '开启 L3 阶段折叠', hint: '把已完结工作阶段折叠为摘要卡片，可随时回读' },
-      { key: 'min_fold_saving', kind: 'int', label: '最小折叠收益 tokens', min: 0, hint: '预计节省超过该值才执行折叠，避免得不偿失' },
-      { key: 'fold_conservatism', kind: 'float', label: '折叠保守系数', min: 0.2, max: 2.5, step: 0.05, hint: '越大越保守（越晚折叠），默认 1.0' },
-      { key: 'fold_cooldown_calls', kind: 'int', label: '折叠冷却调用次数', min: 0, hint: '两次折叠邀请之间至少间隔的模型调用次数' }
+      {"key": "local_cut", "kind": "bool", "label": "L2 本地小切", "hint": "零模型调用，把陈旧工具轮切成 Spine extract 卡片。"},
+      {"key": "l2_min_tokens", "kind": "int", "label": "L2 起线(token)", "hint": "轮中触发阈值；已显式配置时覆盖窗口比例自动值。", "min": 0, "step": 1000},
+      {"key": "l2_turn_end_min_tokens", "kind": "int", "label": "轮末 drain 阈值", "hint": "on_turn_complete 后的轮末连切阈值；显式配置时覆盖自动值。", "min": 0, "step": 1000},
+      {"key": "l2_mid_turn_min_gain", "kind": "int", "label": "轮中最小净省", "hint": "轮中紧急档（total >= 起线）切割要求的最小净省 token。", "min": 0, "step": 500},
+      {"key": "l2_cooldown_calls", "kind": "int", "label": "L2 轮中冷却(调用)", "hint": "轮中非 drain 小切的最小间隔调用次数。", "min": 0},
+      {"key": "keep_rounds", "kind": "int", "label": "保留最近工具轮", "hint": "最近 N 个完整工具轮不切/不折。", "min": 0},
+      {"key": "keep_round_tokens", "kind": "int", "label": "轮末停切目标(token)", "hint": "轮末 drain 切到 total <= 该值为止。", "min": 0, "step": 1000},
+      {"key": "chunk_min", "kind": "int", "label": "最小切块(token)", "hint": "非轮中紧急态下的最小净省。", "min": 0, "step": 100},
+      {"key": "chunk_max", "kind": "int", "label": "最大切块(token)", "hint": "单次贪心拼接工具轮的上限。", "min": 256, "step": 1000},
+      {"key": "l2_cross_user", "kind": "bool", "label": "可跨用户消息切", "hint": "cloud 模式下是否允许越过最后一条真实 user 消息向左切。"},
+      {"key": "big_gate", "kind": "int", "label": "L2 停切线", "hint": "0 = auto（跟可用窗口 usable，即一直工作到 L4 线前）；>0 显式绝对停切线。", "min": 0, "step": 1000},
+      {"key": "usable_window_cap", "kind": "int", "label": "可用窗口封顶(上游 penroUsableWindow)", "hint": "0 = 不封顶；>0 时 usable=min(阈值线, cap)，L2/压力线/urgent/经济门槛一起提前，不改 L4 阈值。", "min": 0, "step": 1000},
+      {"key": "l2_start_ratio", "kind": "float", "label": "L2 起线比例", "hint": "未显式配置 l2_min_tokens 时，起线 = max(min(floor, cap*usable), ratio*usable)。", "min": 0.05, "max": 0.6, "step": 0.01},
+      {"key": "l2_start_ratio_cap", "kind": "float", "label": "起线小窗口封顶比例", "hint": "小窗口下 起线不超过 cap*usable。", "min": 0.2, "max": 1.0, "step": 0.05},
+      {"key": "l2_start_floor", "kind": "int", "label": "起线绝对基准", "hint": "起线公式里的绝对基准（200k 窗口下 0.30*usable=48000）。", "min": 0, "step": 1000},
     ]
-  }
+  },
+  {
+    id: "l3",
+    title: "L3 阶段折叠",
+    desc: "Penro 缓存经济学邀请",
+    fields: [
+      {"key": "stage_fold", "kind": "bool", "label": "L3 阶段折叠", "hint": "向模型发 <live_compact_notice> 邀请，在当前轮搭车提交自包含摘要。"},
+      {"key": "min_fold_saving", "kind": "int", "label": "常规档最小净省", "hint": "显式配置时覆盖窗口比例公式；默认 12000（未显式配置时按 fold_relief_* 自动缩放）。", "min": 0, "step": 500},
+      {"key": "fold_conservatism", "kind": "float", "label": "折叠保守度", "hint": "乘在 c_fix 上；越大越难发起邀请。", "min": 0.0, "max": 5.0, "step": 0.05},
+      {"key": "rewrite_penalty_ratio", "kind": "float", "label": "后缀重写惩罚系数", "hint": "c_fix = suffix_tokens*该值 + est_card_tok*output_over_cache_ratio*0.08。", "min": 0.0, "max": 2.0, "step": 0.01},
+      {"key": "fold_cooldown_calls", "kind": "int", "label": "折叠邀请冷却(调用)", "hint": "基础冷却；被忽略后按 8*2^(n-1) 退避，封顶 32。", "min": 1},
+      {"key": "fold_max_chars", "kind": "int", "label": "摘要最大字符数", "hint": "单段折叠摘要允许的最大字符数。", "min": 256, "step": 500},
+      {"key": "fold_retry", "kind": "bool", "label": "拒绝/查询后重试邀请", "hint": "fold 校验失败或 find 命中后，下一轮发一次 scoped 复核邀请。"},
+      {"key": "fold_occupancy_floor", "kind": "int", "label": "占位门槛基数", "hint": "常规档占位门槛 = min(0.45*usable, cap, 该值 + ratio*usable)。", "min": 0, "step": 1000},
+      {"key": "fold_occupancy_ratio", "kind": "float", "label": "占位门槛比例", "hint": "占位门槛里的窗口比例项。", "min": 0.0, "max": 0.5, "step": 0.01},
+      {"key": "fold_occupancy_cap", "kind": "int", "label": "占位门槛上限", "hint": "占位门槛硬上限。", "min": 0, "step": 1000},
+      {"key": "fold_relief_ratio", "kind": "float", "label": "常规档净省比例", "hint": "minRelief = min(cap_ratio*usable, clamp(min, max, ratio*usable))。", "min": 0.0, "max": 0.3, "step": 0.01},
+      {"key": "fold_relief_cap_ratio", "kind": "float", "label": "净省比例封顶", "hint": "净省 = 不超过 cap_ratio*usable。", "min": 0.0, "max": 0.6, "step": 0.01},
+      {"key": "fold_relief_min", "kind": "int", "label": "净省下限(token)", "hint": "minRelief 的下限。", "min": 0, "step": 1000},
+      {"key": "fold_relief_max", "kind": "int", "label": "净省上限(token)", "hint": "minRelief 的上限（比例项裁剪）。", "min": 0, "step": 1000},
+      {"key": "fold_self_pay_ratio", "kind": "float", "label": "摘要自付比例", "hint": "每段须自付预期摘要成本（估算 est_card = max(300, span*该值)）。", "min": 0.0, "max": 0.5, "step": 0.01},
+      {"key": "fold_min_self_pay", "kind": "int", "label": "小段自付下限", "hint": "≥4 条 summary 时允许的最小自付额度。", "min": 0, "step": 500},
+    ]
+  },
+  {
+    id: "urgent",
+    title: "压力区 / urgent",
+    desc: "上游 brakingMargin 与强制档",
+    fields: [
+      {"key": "hard_urgent_margin_tokens", "kind": "int", "label": "紧急余量(0=自动)", "hint": "0 = 上游 brakingMargin（自适应 12k~24k）；>0 固定绝对紧急余量。", "min": 0, "step": 1000},
+      {"key": "braking_p90_mult", "kind": "float", "label": "brakingMargin p90 倍数", "hint": "margin = clamp(max(mult*gP90,gMax)+pad, min, min(frac*usable, max))。", "min": 0.0, "max": 10.0, "step": 0.5},
+      {"key": "braking_padding_tokens", "kind": "int", "label": "brakingMargin padding", "hint": "用户轮抵达余量（token）。", "min": 0, "step": 100},
+      {"key": "braking_min_tokens", "kind": "int", "label": "brakingMargin 下限", "hint": "紧急余量下限（= readHardCap）。", "min": 0, "step": 1000},
+      {"key": "braking_max_tokens", "kind": "int", "label": "brakingMargin 上限", "hint": "紧急余量上限（= 2*readHardCap）。", "min": 0, "step": 1000},
+      {"key": "braking_max_fraction", "kind": "float", "label": "brakingMargin 窗口比例封顶", "hint": "小窗口下余量不超过该比例*usable。", "min": 0.0, "max": 1.0, "step": 0.01},
+      {"key": "urgent_gap_calls", "kind": "int", "label": "urgent 间隔(调用)", "hint": "两次 urgent 邀请最小间隔。", "min": 1},
+      {"key": "urgent_cooldown_calls", "kind": "int", "label": "urgent 冷却(调用)", "hint": "urgent 邀请被忽略后的冷却。", "min": 1},
+      {"key": "urgent_min_relief", "kind": "int", "label": "urgent 最小净省", "hint": "urgent/retry 档绕过经济门槛后的最小净省（上游 MIN_URGENT_RELIEF）。", "min": 0, "step": 64},
+      {"key": "post_fold_gap_calls", "kind": "int", "label": "折叠后静默期(调用)", "hint": "fold 成功后常规档静默的调用数。", "min": 0},
+    ]
+  },
 ]
 
 const ALL_PARAM_KEYS = ['engine_mode'].concat(PARAM_GROUPS.flatMap(g => g.fields.map(f => f.key)))
@@ -446,6 +568,21 @@ function coerceParam(key, raw) {
   if (key === 'engine_mode') return raw === 'local' ? 'local' : 'cloud'
   if (!spec) return raw
   if (spec.kind === 'bool') return raw === true || raw === 'true' || raw === 1 || raw === '1'
+  if (spec.kind === 'json') {
+    if (Array.isArray(raw)) return raw.map(x => String(x).trim()).filter(Boolean)
+    if (typeof raw === 'string') {
+      const t = raw.trim()
+      if (t.startsWith('[')) {
+        try {
+          const parsed = JSON.parse(t)
+          if (Array.isArray(parsed)) return parsed.map(x => String(x).trim()).filter(Boolean)
+        } catch (_) { /* fall through to CSV */ }
+      }
+      return t.split(/[\n,，]+/).map(x => x.trim()).filter(Boolean)
+    }
+    return Array.isArray(FALLBACK_DEFAULTS[key]) ? FALLBACK_DEFAULTS[key].slice() : []
+  }
+  if (spec.kind === 'str') return raw === undefined || raw === null ? '' : String(raw)
   const n = Number(raw)
   if (!Number.isFinite(n)) return Number(FALLBACK_DEFAULTS[key] || 0)
   if (spec.kind === 'int') return Math.max(spec.min !== undefined ? spec.min : 0, Math.round(n))
@@ -1517,7 +1654,7 @@ function buildFormFromConfig(cfg) {
     if (key === 'engine_mode') continue
     const spec = PARAM_GROUPS.flatMap(g => g.fields).find(f => f.key === key)
     const raw = cfg[key] !== undefined && cfg[key] !== null ? cfg[key] : FALLBACK_DEFAULTS[key]
-    form[key] = spec.kind === 'bool' ? coerceParam(key, raw) : Number(raw)
+    form[key] = (spec.kind === 'bool' || spec.kind === 'json' || spec.kind === 'str') ? coerceParam(key, raw) : Number(raw)
   }
   return form
 }
@@ -1697,7 +1834,16 @@ function ParamsContent({ store, wide }) {
           children: [
             jsx('div', { className: 'text-xs font-semibold text-foreground mt-0.5', children: group.title }),
             ...group.fields.map(f =>
-              f.kind === 'bool'
+              (f.kind === 'json' || f.kind === 'str')
+                ? jsx(TextField, {
+                    key: f.key,
+                    fieldKey: f.key,
+                    label: f.label,
+                    hint: f.hint,
+                    value: f.kind === 'json' ? JSON.stringify(form[f.key]) : String(form[f.key] === undefined ? '' : form[f.key]),
+                    onChange: v => setField(f.key, coerceParam(f.key, v))
+                  })
+                : f.kind === 'bool'
                 ? jsx(ToggleField, {
                     key: f.key,
                     fieldKey: f.key,
@@ -1766,6 +1912,7 @@ function paramEqual(key, a, b) {
   const spec = PARAM_GROUPS.flatMap(g => g.fields).find(f => f.key === key)
   if (key === 'engine_mode') return String(a) === String(b)
   if (spec && spec.kind === 'bool') return !!a === !!b
+  if (spec && (spec.kind === 'json' || spec.kind === 'str')) return JSON.stringify(a) === JSON.stringify(b)
   return Number(a) === Number(b)
 }
 

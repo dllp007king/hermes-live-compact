@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import ast
+import re
 import os
 import shutil
 import sys
@@ -787,6 +789,46 @@ class TestSessionIdResolution(PanelApiTestCase):
         r3 = API._apply_control("freeze", session_id=sid)
         self.assertTrue(r3["ok"])
         self.assertTrue(self._read_overrides_file("sess-victim")["freeze"])
+
+
+class UiParityTests(unittest.TestCase):
+    """Dashboard web page, desktop panel schema and API fallback must expose every engine DEFAULTS key."""
+
+    @staticmethod
+    def _engine_keys() -> set:
+        src = (PLUGIN_DIR / "engine.py").read_text(encoding="utf-8")
+        marker = "DEFAULTS: dict[str, Any] = {"
+        start = src.index(marker) + len("DEFAULTS: dict[str, Any] = ")
+        depth = 0
+        for i in range(start, len(src)):
+            if src[i] == "{":
+                depth += 1
+            elif src[i] == "}":
+                depth -= 1
+                if depth == 0:
+                    block = src[start:i + 1]
+                    return set(ast.literal_eval(block).keys())
+        raise AssertionError("DEFAULTS block not found")
+
+    def test_dashboard_common_fields_cover_all_defaults(self) -> None:
+        js = (DASHBOARD_DIR / "dist" / "index.js").read_text(encoding="utf-8")
+        block = js[js.index("const COMMON_FIELDS = ["):]
+        block = block[:block.index("];")]
+        keys = set(re.findall(r'\["([a-z_0-9]+)",\s*"', block))
+        self.assertEqual(keys, self._engine_keys())
+
+    def test_desktop_plugin_param_schema_covers_all_defaults(self) -> None:
+        js = (PLUGIN_DIR / "desktop" / "plugin.js").read_text(encoding="utf-8")
+        keys = set(re.findall(r'"key":\s*"([a-z_0-9]+)"', js))
+        keys.add("engine_mode")  # rendered by the dedicated engine_mode selector (ALL_PARAM_KEYS prefix)
+        self.assertEqual(keys, self._engine_keys())
+
+    def test_api_static_fallback_keys_match_defaults(self) -> None:
+        src = PLUGIN_API_PATH.read_text(encoding="utf-8")
+        m = re.search(r'DEFAULTS = \{\n.*?\n    \}\n', src, re.S)
+        self.assertIsNotNone(m)
+        keys = set(re.findall(r'"([a-z_0-9]+)":', m.group(0)))
+        self.assertEqual(keys, self._engine_keys())
 
 
 if __name__ == "__main__":
