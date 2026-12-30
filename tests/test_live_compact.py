@@ -1726,5 +1726,87 @@ class ReadNextArgsTests(unittest.TestCase):
             self.assertIn("next_args", (page.get("hint") or ""))
 
 
+class UpstreamSyncTests(_BaseTestCase):
+    """usable_window_cap (penroUsableWindow) and upstream one-invitation-per-step notice timing."""
+
+    def _engine(self, ctx_len: int, cfg: dict[str, Any] | None = None) -> LiveCompactEngine:
+        engine, _shadow, _sid = self.make_engine(cfg)
+        engine.update_model("test-model", ctx_len)
+        engine.threshold_percent = 0.8
+        engine.threshold_tokens = int(ctx_len * 0.8)
+        return engine
+
+    def test_usable_window_cap_shifts_usable_not_l4(self) -> None:
+        e = self._engine(524_288, {"usable_window_cap": 300_000})
+        self.assertEqual(e._usable_window(), 300_000)
+        # L4 threshold untouched by the cap
+        self.assertEqual(e.threshold_tokens, int(524_288 * 0.8))
+        # big_gate auto follows the capped usable window
+        self.assertEqual(e._effective_big_gate(), 300_000)
+        lo, _te = e._effective_l2_thresholds()
+        self.assertAlmostEqual(lo, int(0.30 * 300_000), delta=2)
+        self.assertEqual(e._pressure()["usable"], 300_000)
+
+        e2 = self._engine(524_288, {"usable_window_cap": 900_000})
+        self.assertEqual(e2._usable_window(), int(524_288 * 0.8))
+
+    def _l3_session(self, **over: Any):
+        cfg: dict[str, Any] = {
+            "ingress_offload": True,
+            "ingress_min_tokens": 4000,
+            "local_cut": False,
+            "stage_fold": True,
+            "min_fold_saving": 2000,
+            "rewrite_penalty_ratio": 0.01,
+            "fold_conservatism": 1.0,
+            "fold_cooldown_calls": 1,
+            "keep_rounds": 2,
+        }
+        cfg.update(over)
+        engine, _shadow, _sid = self.make_engine(cfg)
+        msgs: list[dict[str, Any]] = [{"role": "user", "content": "Implement caching layer and tests."}]
+        for i in range(1, 21):
+            msgs.extend(make_round(i, 6000))
+        assert_tool_pairs_valid(msgs)
+        return engine, msgs
+
+    @staticmethod
+    def _has_notice(proj: Any) -> bool:
+        return bool(proj) and "<live_compact_notice>" in message_text(proj[-1].get("content"))
+
+    def test_notice_once_per_step_no_routine_reminder_and_ignore_backoff(self) -> None:
+        engine, msgs = self._l3_session()
+        r1 = engine.select_context(msgs)
+        self.assertTrue(self._has_notice(r1))
+        self.assertEqual(engine.notice_count, 1)
+
+        # next request inside the same grant window: no reminder, no new count
+        r2 = engine.select_context(msgs)
+        self.assertFalse(self._has_notice(r2))
+        self.assertEqual(engine.notice_count, 1)
+
+        # following request: grant expired unused -> ignore streak + backoff, still no notice
+        r3 = engine.select_context(msgs)
+        self.assertFalse(self._has_notice(r3))
+        self.assertEqual(engine.notice_count, 1)
+        self.assertEqual(engine._ignore_streak, 1)
+
+        # cooldown was fold_cooldown_calls(=1) * 2^0 = 1 call -> next call may invite again
+        r4 = engine.select_context(msgs)
+        self.assertTrue(self._has_notice(r4))
+        self.assertEqual(engine.notice_count, 2)
+
+    def test_unattachable_notice_not_counted(self) -> None:
+        engine, msgs = self._l3_session()
+        proj = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "ok"}]
+        self.assertFalse(engine._notice_attachable(proj))
+        out = engine._maybe_stage_fold_notice(msgs, proj)
+        self.assertIs(out, proj) if out is proj else self.assertEqual(out, proj)
+        self.assertEqual(engine.notice_count, 0)
+        self.assertEqual(engine._next_invite_call, 0)
+        self.assertTrue(engine._notice_attachable([{"role": "tool", "content": "x", "tool_call_id": "c1"}]))
+        self.assertTrue(engine._notice_attachable([{"role": "user", "content": "hi"}]))
+
+
 if __name__ == "__main__":
     unittest.main()

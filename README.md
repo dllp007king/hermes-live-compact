@@ -508,8 +508,9 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
    - **折叠范围分档**：`_collect_groups` 给每个组打 `zone`：`done`（最新一条真实 user 消息之前的已完成阶段）/ `active`（之后、仍在保护尾之外的）。**常规经济档只折 `done`**（以及被它纳入的旧摘要）；`urgent` / `retry` 档可扩展到 `active`；保护尾（`keep_rounds`）永远不在可折范围。
 2. **冷却与退避**：
    - 基础冷却间隔 `fold_cooldown_calls` 默认 **8** 次模型调用。
-   - 一次授权发出后，每隔 ≥ 2 次调用最多补发 **2 次**轻量提醒（总计最多 3 次提示，`emits` 从 1 计到 `< 3`）；若仍忽略（`since_emit >= 2`），作废本次授权并累加 `_ignore_streak`。
-   - 忽略后的冷却时间为 `min(32, cooldown_base * 2 ** min(10, max(0, _ignore_streak - 1)))`（默认首次忽略 16 次调用，再次忽略 32 次调用封顶）；若授权超过 16 次调用未用或用户消息签名变化，授权也会自动作废（不增加 `_ignore_streak`）。
+   - **一步一邀请（对齐上游）**：一次授权只在发出的那一步出现一次，**不再**每隔 2 次调用补发常规提醒；下一次调用时若仍未使用即视为忽略，作废授权并累加 `_ignore_streak`（`urgent` 授权例外：仍保留 1 次重复提醒）。
+   - 忽略后的冷却时间为 `min(32, cooldown_base * 2 ** min(10, max(0, _ignore_streak - 1)))`（默认首次忽略 16 次调用，再次忽略 32 次调用封顶）；用户消息签名变化也会使授权自动作废（不增加 `_ignore_streak`）。
+   - **不可附着的投影不计数**：`_notice_attachable(proj)` 要求在尾部 `tool`/`user` 消息（非合成卡）上能真正挂上便签；挂不上时不发、不计 `notices_sent`、不消耗冷却。
    - **urgent 邀请不受 `_ignore_streak` 抑制**：被忽略后只按 `urgent_cooldown_calls`（默认 **4** 次调用）间隔即可重发。
    - 模型成功提交折叠后，`_ignore_streak` 清零，并重置基础冷却 `_next_invite_call = _call_idx + fold_cooldown_calls`。
    - **折叠后静默期**：成功后记 `_post_fold_until = _call_idx + post_fold_gap_calls`（默认 **8** 次调用），期间常规档不再发邀请（`urgent` / `retry` 不受限）；`post_l3_gap_calls`（默认 **4**）用于 L3 与其它提示之间的互斥间隔。
@@ -629,6 +630,7 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 | `l2_start_ratio` | float | `0.30` | 无 | 未显式配置 `l2_min_tokens` 时，L2 起线占可用窗口的比例（对齐上游 `hybridL2Start`） |
 | `l2_start_ratio_cap` | float | `0.55` | 无 | 小窗口时起线绝对值的封顶比例（`min(l2_start_floor, cap*usable)`） |
 | `l2_start_floor` | int | `48000` | 无 | 起线比例的绝对基准（200k 窗口下 `0.30*usable` 恰为 48000） |
+| `usable_window_cap` | int | `0` | 无 | 对齐上游 `penroUsableWindow`：`>0` 时把可用窗口 `usable` 封顶到该值（有效值 `min(阈值线, cap)`），L2 起线/`big_gate`/压力线/urgent 余量/经济门槛全部随之按更小窗口提前；**不修改 L4 阈值 `threshold_tokens`**，因此触发点永久低于 L4 线，不会锁死 |
 
 > 补充：L2 卡片内 `KEEP` 段的字符预算为内置常量 **7000** 字符。
 

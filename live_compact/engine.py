@@ -139,6 +139,7 @@ DEFAULTS: dict[str, Any] = {
     "chunk_max": 32000,
     "l2_cross_user": False,
     "big_gate": 0,
+    "usable_window_cap": 0,  # 0=off; >0 caps usableWindow (upstream penroUsableWindow); L4 threshold stays
     "stage_fold": True,
     "fold_conservatism": 1.0,
     "rewrite_penalty_ratio": 0.45,
@@ -2237,11 +2238,16 @@ class LiveCompactEngine(ContextEngine):
     def _usable_window(self) -> int:
         tt = _safe_int(self.threshold_tokens, 0)
         if tt > 0:
-            return tt
-        ctx = _safe_int(self.context_length, 0)
-        if ctx > 0:
-            return max(1, int(ctx * float(self.threshold_percent)))
-        return 0
+            base = tt
+        else:
+            ctx = _safe_int(self.context_length, 0)
+            base = max(1, int(ctx * float(self.threshold_percent))) if ctx > 0 else 0
+        # upstream penroUsableWindow: user cap on the usable window. L4 (threshold_tokens) is untouched;
+        # L2 start / big_gate / urgent zone / fold economics all move earlier together.
+        cap = _safe_int(self.config.get("usable_window_cap"), 0)
+        if cap > 0 and base > 0:
+            base = min(base, max(1, cap))
+        return base
 
     def _note_pressure_measurement(self, measured: int) -> None:
         """Feed the per-step token-growth estimator used by the braking margin."""
@@ -2638,6 +2644,21 @@ class LiveCompactEngine(ContextEngine):
         return sha256_hex("")[:16]
 
     @staticmethod
+    def _notice_attachable(proj: list[dict[str, Any]]) -> bool:
+        """True when a notice can really be attached (mirrors _attach_notice_to_tail's skips)."""
+        if not proj:
+            return False
+        last = proj[-1]
+        if not isinstance(last, dict):
+            return False
+        role = last.get("role")
+        if role not in ("tool", "user"):
+            return False
+        if role == "user" and assistant_tool_ids(last):
+            return False
+        return True
+
+    @staticmethod
     def _attach_notice_to_tail(proj: list[dict[str, Any]], notice_text: str) -> list[dict[str, Any]]:
         """Attach an ephemeral <live_compact_notice> to the tail of the last tool or genuine user message.
 
@@ -2673,45 +2694,45 @@ class LiveCompactEngine(ContextEngine):
     ) -> list[dict[str, Any]]:
         if not has_valid_tool_pairing(proj):
             return proj
+        # Only count a notice we can actually attach (tail must be tool/user, not a synthetic card):
+        # upstream delivers one invitation per step; a dropped attach must not consume the cooldown.
+        if not self._notice_attachable(proj):
+            return proj
         user_sig = self._user_signature(l1_msgs)
         cooldown_base = max(1, _safe_int(self.config.get("fold_cooldown_calls"), 8))
 
         if self._grant is not None:
             issued_call = _safe_int(self._grant.get("issued_call"), self._call_idx)
-            last_emit = _safe_int(self._grant.get("last_emit_call"), issued_call)
-            if self._grant.get("user_sig") != user_sig or (self._call_idx - issued_call > 16):
+            was_urgent = bool(self._grant.get("urgent"))
+            if self._grant.get("user_sig") != user_sig:
                 self._grant = None
-            else:
-                emits = _safe_int(self._grant.get("emits"), 1)
-                since_emit = self._call_idx - last_emit
-                if emits < 3:
-                    if since_emit >= 2:
-                        self._grant["emits"] = emits + 1
-                        self._grant["last_emit_call"] = self._call_idx
-                        self.notice_count += 1
-                        reminder = (
-                            "<live_compact_notice>\n"
-                            "[PLUGIN METADATA — context hint, not a user message]\n"
-                            "Live Compact fold reminder (ephemeral, not saved to session history):\n"
-                            "此前发出的折叠区间授权仍有效。若这些旧阶段已不再需要逐字保留在当前上下文，"
-                            "请单独调用 live_compact_context(action=\"fold\", changes=[{\"start_id\":\"<g标签>\","
-                            "\"end_id\":\"<g标签>\",\"text\":\"自包含摘要\"}])；text=null 为可逆删除占位。否则请继续当前任务。\n"
-                            "</live_compact_notice>"
-                        )
-                        return self._attach_notice_to_tail(proj, reminder)
-                    return proj
+            elif self._call_idx - issued_call > 1:
+                # One invitation per step (upstream): no routine reminders; an unused offer counts as
+                # ignored and backs off 8*2^(streak-1) steps (cap 32). Urgent uses URGENT_GAP.
+                self._grant = None
+                if was_urgent:
+                    self._next_invite_call = self._call_idx + max(1, _safe_int(self.config.get("urgent_cooldown_calls"), 4))
                 else:
-                    if since_emit >= 2:
-                        was_urgent = bool(self._grant.get("urgent"))
-                        self._grant = None
-                        if not was_urgent:
-                            self._ignore_streak += 1
-                            exp = min(10, max(0, self._ignore_streak - 1))
-                            cd = min(32, cooldown_base * (2 ** exp))
-                            self._next_invite_call = self._call_idx + cd
-                        else:
-                            # Urgent invitations are not suppressed by ignore streak (upstream URGENT_GAP).
-                            self._next_invite_call = self._call_idx + max(1, _safe_int(self.config.get("urgent_cooldown_calls"), 4))
+                    self._ignore_streak += 1
+                    exp = min(10, max(0, self._ignore_streak - 1))
+                    self._next_invite_call = self._call_idx + min(32, cooldown_base * (2 ** exp))
+            elif was_urgent and self._call_idx > issued_call and _safe_int(self._grant.get("emits"), 1) < 2:
+                # Upstream keeps exactly one repeat of an urgent invitation while the grant is alive.
+                self._grant["emits"] = 2
+                self._grant["last_emit_call"] = self._call_idx
+                self.notice_count += 1
+                reminder = (
+                    "<live_compact_notice>\n"
+                    "[PLUGIN METADATA — context hint, not a user message]\n"
+                    "Live Compact URGENT fold repeat (ephemeral, not saved to session history):\n"
+                    "Near the window limit — fold one of the authorized ranges now with "
+                    "live_compact_context(action=\"fold\", changes=[{\"start_id\":\"<g label>\","
+                    "\"text\":\"self-contained summary\"}]) (text=null deletes reversibly).\n"
+                    "</live_compact_notice>"
+                )
+                return self._attach_notice_to_tail(proj, reminder)
+            else:
+                return proj
 
         press = self._pressure()
         usable = max(0, _safe_int(press.get("usable"), 0))

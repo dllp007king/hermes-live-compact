@@ -104,7 +104,7 @@ context:
   # fold_conservatism: 1.0        # float，折叠保守度系数，乘在 c_fix 上（下限 max(0.0, v)）
   # rewrite_penalty_ratio: 0.45   # float，折叠点后后缀缓存重写惩罚系数（c_fix = suffix_tokens*ratio + est_card_tok*output_over_cache_ratio*0.08）
   # min_fold_saving: 12000        # int，显式配置时作为普通档门槛下限（覆盖窗口比例公式）；未显式配置(默认)时按 useful 窗口自动缩放
-  # fold_cooldown_calls: 8        # int，折叠邀请基础冷却调用次数；忽略提醒后冷却按 2 倍退避（上限 32 次）
+  # fold_cooldown_calls: 8        # int，折叠邀请基础冷却调用次数；一步一邀请（无常规提醒），被忽略后冷却按 2 倍退避（上限 32 次）
   # hard_urgent_margin_tokens: 0   # int，0 = auto（上游 brakingMargin：clamp(max(2*p90,gMax)+400, 12000, min(0.35*usable, 24000))）；>0 固定绝对紧急余量
   # fold_max_chars: 32000         # int，单段折叠摘要的最大字符数（代码下限 max(256, v)）
   #
@@ -112,6 +112,7 @@ context:
   # l2_start_ratio: 0.3           # float，L2 起线比例：0.30*usable（与 l2_start_floor 取大，再受 l2_start_ratio_cap*usable 封顶）
   # l2_start_ratio_cap: 0.55      # float，小窗口起线封顶比例（min(48000, 0.55*usable)）
   # l2_start_floor: 48000         # int，L2 起线绝对下限（200k 窗口下 0.30*160000=48000，与旧默认一致）
+  # usable_window_cap: 0          # int，对齐上游 penroUsableWindow：>0 时 usable=min(阈值线, cap)，L2/压力线/urgent/经济门槛一起提前，不动 L4 阈值
   # braking_p90_mult: 2.0         # float，brakingMargin 取 p90 步增长倍数
   # braking_padding_tokens: 400   # int，brakingMargin 的用户轮 padding
   # braking_min_tokens: 12000     # int，brakingMargin 下限（= readHardCap）

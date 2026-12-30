@@ -200,6 +200,7 @@ All 57 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under 
 | `l2_start_ratio` | `0.30` | Auto L2 start as a fraction of the usable window (upstream `hybridL2Start`) |
 | `l2_start_ratio_cap` | `0.55` | Relative cap used inside `hybridL2Start` |
 | `big_gate` | `0` | Absolute L2 stop line; `0` = follow the usable window (L4 threshold) |
+| `usable_window_cap` | `0` | Upstream `penroUsableWindow`: caps the usable window to `min(threshold line, cap)` when `> 0`, shifting L2 start/`big_gate`/pressure line/urgent margin/economic gates earlier while leaving the L4 threshold untouched |
 | `keep_rounds` | `3` | Complete rounds always kept verbatim at the tail |
 | `stage_fold` | `true` | L3 on/off |
 | `min_fold_saving` | `12000` | Explicit override of the routine fold saving threshold (0 = ratio-based) |
