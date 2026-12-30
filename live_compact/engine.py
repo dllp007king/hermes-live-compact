@@ -138,13 +138,35 @@ DEFAULTS: dict[str, Any] = {
     "chunk_min": 1000,
     "chunk_max": 32000,
     "l2_cross_user": False,
-    "big_gate": 650000,
+    "big_gate": 0,
     "stage_fold": True,
     "fold_conservatism": 1.0,
     "rewrite_penalty_ratio": 0.45,
     "min_fold_saving": 12000,
     "fold_cooldown_calls": 8,
-    "hard_urgent_margin_tokens": 32000,
+    "hard_urgent_margin_tokens": 0,
+    "urgent_gap_calls": 4,
+    "urgent_min_relief": 256,
+    "braking_p90_mult": 2.0,
+    "braking_padding_tokens": 400,
+    "braking_min_tokens": 12000,
+    "braking_max_tokens": 24000,
+    "braking_max_fraction": 0.35,
+    "l2_start_ratio": 0.30,
+    "l2_start_ratio_cap": 0.55,
+    "l2_start_floor": 48000,
+    "fold_occupancy_floor": 16000,
+    "fold_occupancy_ratio": 0.08,
+    "fold_occupancy_cap": 96000,
+    "fold_relief_ratio": 0.04,
+    "fold_relief_cap_ratio": 0.20,
+    "fold_relief_min": 12000,
+    "fold_relief_max": 32000,
+    "fold_self_pay_ratio": 0.10,
+    "fold_min_self_pay": 4000,
+    "fold_retry": True,
+    "urgent_cooldown_calls": 4,
+    "post_fold_gap_calls": 8,
     "fold_max_chars": 32000,
     "threshold_percent": 0.8,
     "threshold_tokens": 0,
@@ -194,6 +216,7 @@ _BOOL_SETTING_KEYS = {
     "local_cut",
     "l2_cross_user",
     "stage_fold",
+    "fold_retry",
     "restore_raw_for_official",
 }
 
@@ -281,6 +304,13 @@ class LiveCompactEngine(ContextEngine):
         self._call_idx = 0
         self._turn_end_pending = False
         self._last_l2_cut_call = -10**9
+        self._growth_samples: list[int] = []
+        self._last_measured_tokens: int = 0
+        self._last_urgent_call: int = -10**9
+        self._last_urgent_headroom: int | None = None
+        self._retry_grant: dict[str, Any] | None = None
+        self._post_fold_until = 0
+        self._suspect_l3_call = -10**9
 
         self._grant: dict[str, Any] | None = None
         self._find_labels: dict[str, dict[str, Any]] = {}
@@ -966,12 +996,15 @@ class LiveCompactEngine(ContextEngine):
                     self._frozen = False
                     self._panel_overrides_mtime = -1.0
                 return
-            mt = path.stat().st_mtime_ns
-            if not force and mt == self._panel_overrides_mtime:
-                return
             raw = path.read_bytes()
+            # Content signature, not mtime only: NTFS/FUSE mounts can keep mtime_ns unchanged
+            # across rapid rewrites (panel writes freeze/unfreeze within the same tick).
+            sig = (len(raw), hash(raw))
+            if not force and sig == getattr(self, "_panel_overrides_sig", None):
+                return
+            self._panel_overrides_sig = sig
+            self._panel_overrides_mtime = path.stat().st_mtime_ns
             data = json.loads(raw.decode("utf-8", errors="replace"))
-            self._panel_overrides_mtime = mt
             if not isinstance(data, dict):
                 return
             self._frozen = bool(data.get("freeze", False))
@@ -1095,31 +1128,120 @@ class LiveCompactEngine(ContextEngine):
                     "action": {
                         "type": "string",
                         "enum": ["read", "find", "fold", "replace", "status"],
+                        "description": (
+                            "read: fetch archived verbatim text by target; find: search archived spans by "
+                            "literal keywords; fold: summarize/delete old grouped ranges; replace: fold "
+                            "with override; status: engine counters."
+                        ),
                     },
-                    "target": {"type": "string"},
-                    "offset": {"type": "integer"},
-                    "limit": {"type": "integer"},
-                    "column": {"type": "integer"},
-                    "query": {"type": "string"},
+                    "target": {
+                        "type": "string",
+                        "description": (
+                            "Archive handle for action=read. Forms: ingress:<tool_call_id> (raw tool output "
+                            "shown as a preview card), cut:<id> (L2 local-cut archive), fold:<id> (L3 fold "
+                            "archive), official:<id> (L4 official backup), fold:index (directory of all "
+                            "fold/cut archives), fold:<id>:catalog (line-number index of one archive). "
+                            "Append #LA-LB for an inclusive line range, e.g. fold:9f3c#12-40 or "
+                            "ingress:call_ab#1-50 (same as passing offset/limit by line)."
+                        ),
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": (
+                            "1-based LINE number to start reading from (default 1). Not a token or "
+                            "character index; for a character position inside one huge line use column."
+                        ),
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of lines to return (default 120, capped at 500).",
+                    },
+                    "column": {
+                        "type": "integer",
+                        "description": (
+                            "CHARACTER offset inside the start line (default 0). Use it to continue a long "
+                            "single line whose output was truncated at ~12000 chars: pass the value from "
+                            "nextColumn / next_args['column'] together with the matching offset."
+                        ),
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": (
+                            "Literal keyword filter for read (plain substring, case-sensitive; not a "
+                            "regex). Only lines containing it are returned. Works together with "
+                            "offset/limit/column and line ranges."
+                        ),
+                    },
                     "queries": {
                         "type": "array",
                         "items": {"type": "string"},
+                        "description": (
+                            "For action=find: 1-8 literal keywords (<=512 chars each) matched against "
+                            "archived spans; returns line refs with their archive target."
+                        ),
                     },
                     "changes": {
                         "type": "array",
+                        "description": (
+                            "For action=fold: 1-8 disjoint changes. start_id/end_id MUST be g-labels "
+                            "copied from the most recent fold invitation or from a fresh find / "
+                            "fold:index result; never reuse labels from memory (labels are renumbered "
+                            "after every fold or new user turn and stale labels fail as unknown)."
+                        ),
                         "items": {
                             "type": "object",
                             "properties": {
-                                "start_id": {"type": "string"},
-                                "end_id": {"type": "string"},
-                                "text": {"type": ["string", "null"]},
-                                "override": {"type": "boolean"},
+                                "start_id": {
+                                    "type": "string",
+                                    "description": (
+                                        "First g-label of the range (e.g. g0003). May also be written "
+                                        "as start_id=\"g0003..g0008\" with end_id omitted."
+                                    ),
+                                },
+                                "end_id": {
+                                    "type": "string",
+                                    "description": (
+                                        "Last g-label of the range (inclusive, same continuous run as "
+                                        "start_id). Omit end_id for a single-label range."
+                                    ),
+                                },
+                                "text": {
+                                    "type": ["string", "null"],
+                                    "description": (
+                                        "Self-contained summary replacing the range; must keep exact "
+                                        "names, paths, numbers, unresolved errors and next steps. "
+                                        "null means a REVERSIBLE deletion: the range collapses to a "
+                                        "pointer card while the verbatim text stays archived and "
+                                        "readable via fold:<id>."
+                                    ),
+                                },
+                                "override": {
+                                    "type": "boolean",
+                                    "description": (
+                                        "Force the fold even when it saves little, or to supersede an "
+                                        "existing fold/summary card in place (same as action=replace)."
+                                    ),
+                                },
                             },
                         },
                     },
-                    "start_id": {"type": "string"},
-                    "end_id": {"type": "string"},
-                    "text": {"type": ["string", "null"]},
+                    "start_id": {
+                        "type": "string",
+                        "description": (
+                            "Top-level shorthand for a single change; must be a current g-label from "
+                            "the latest invitation or find / fold:index result."
+                        ),
+                    },
+                    "end_id": {
+                        "type": "string",
+                        "description": "Top-level shorthand: optional end g-label for that single change.",
+                    },
+                    "text": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "Top-level shorthand summary text; null = reversible deletion pointer."
+                        ),
+                    },
                 },
                 "required": ["action"],
             },
@@ -1176,10 +1298,48 @@ class LiveCompactEngine(ContextEngine):
         s = str(label or "")
         return (int(s[1:]), s) if len(s) > 1 and s[1:].isdigit() else (10**9, s)
 
+    def _recommend_ranges(self, labels: dict[str, dict[str, Any]], *, limit: int = 3) -> list[tuple[str, str, str, int]]:
+        """Group labels into contiguous same-run ranges and return the biggest few."""
+        if not labels:
+            return []
+        ranges: list[tuple[str, str, str, int]] = []
+        prev_run = None
+        cur_first = cur_last = None
+        cur_kind = ""
+        cur_tokens = 0
+        for k in sorted(labels.keys(), key=self._label_sort_key):
+            info = labels.get(k) or {}
+            run = info.get("run_id")
+            kind = str(info.get("kind") or "")
+            toks = _safe_int(info.get("tokens"), 0)
+            if cur_first is not None and run == prev_run and kind == cur_kind:
+                cur_last = k
+                cur_tokens += toks
+            else:
+                if cur_first is not None:
+                    ranges.append((cur_first, cur_last or cur_first, cur_kind, cur_tokens))
+                cur_first, cur_last, cur_kind, cur_tokens = k, k, kind, toks
+            prev_run = run
+        if cur_first is not None:
+            ranges.append((cur_first, cur_last or cur_first, cur_kind, cur_tokens))
+        ranges.sort(key=lambda r: -r[3])
+        return ranges[: max(1, limit)]
+
     def _fold_err(self, msg: str, labels: dict[str, dict[str, Any]] | None = None) -> str:
         """Return error JSON with a concise text 'hint' listing valid labels and end_id examples."""
         if labels is None:
             labels = self._get_labels_for_fold(self._last_l1_msgs) if self._last_l1_msgs else {}
+        # A rejected fold earns one immediate scoped follow-up invitation (upstream retry grant).
+        if labels:
+            try:
+                if _parse_bool(self.config.get("fold_retry"), True):
+                    self._retry_grant = {
+                        "labels": dict(labels),
+                        "issued_call": self._call_idx,
+                        "user_sig": self._user_signature(self._last_l1_msgs) if self._last_l1_msgs else "",
+                    }
+            except Exception:
+                pass
         by_run: dict[Any, list[str]] = {}
         sorted_keys = sorted(labels.keys(), key=self._label_sort_key)
         for k in sorted_keys:
@@ -1195,11 +1355,24 @@ class LiveCompactEngine(ContextEngine):
         if not parts:
             hint = "No labels currently available; call select_context first or use action='find' with queries=[...] to discover labels."
         else:
+            recs = self._recommend_ranges(labels)
+            rec_txt = ""
+            if recs:
+                rec_txt = (
+                    " Top foldable ranges right now (copy verbatim; labels are renumbered on every request, "
+                    "never reuse numbers from memory): "
+                    + "; ".join(
+                        f"{a}..{b} (kind={k}, ~{t} tokens)" if a != b else f"{a} (kind={k}, ~{t} tokens)"
+                        for a, b, k, t in recs
+                    )
+                    + "."
+                )
             hint = (
                 f"Available labels ({len(labels)} total): "
                 + "; ".join(parts)
                 + ". start_id and end_id must belong to the same continuous run (never cross user messages); "
                 "omit end_id to fold just start_id."
+                + rec_txt
             )
         return self._err_json(msg, hint=hint)
 
@@ -1420,6 +1593,16 @@ class LiveCompactEngine(ContextEngine):
                 break
 
         self._find_labels = found_labels
+        # A successful scoped find earns one immediate follow-up invitation (upstream retry grant).
+        if found_labels and _parse_bool(self.config.get("fold_retry"), True):
+            try:
+                self._retry_grant = {
+                    "labels": dict(found_labels),
+                    "issued_call": self._call_idx,
+                    "user_sig": self._user_signature(self._last_l1_msgs) if self._last_l1_msgs else "",
+                }
+            except Exception:
+                pass
         return json.dumps({
             "results": results,
             "count": len(results),
@@ -1464,10 +1647,10 @@ class LiveCompactEngine(ContextEngine):
 
         labels = self._get_labels_for_fold(l1)
         fold_max_chars = max(256, _safe_int(self.config.get("fold_max_chars"), 32000))
+        press = self._pressure()
         urgent = bool(
-            self.context_length > 0
-            and (self.context_length - max(0, self.last_prompt_tokens))
-            <= _safe_int(self.config.get("hard_urgent_margin_tokens"), 32000)
+            _safe_int(press.get("usable"), 0) > 0
+            and _safe_int(press.get("headroom"), 0) <= _safe_int(press.get("margin"), 0)
         )
 
         # Existing spans resolved on l1 so overlapping old spans are cleanly superseded.
@@ -1691,6 +1874,7 @@ class LiveCompactEngine(ContextEngine):
         self._find_labels = {}
         self._ignore_streak = 0
         self._next_invite_call = self._call_idx + _safe_int(self.config.get("fold_cooldown_calls"), 8)
+        self._post_fold_until = self._call_idx + max(1, _safe_int(self.config.get("post_fold_gap_calls"), 8))
         self._save_state()
 
         return json.dumps({
@@ -1767,6 +1951,10 @@ class LiveCompactEngine(ContextEngine):
                 self._l1_dirty = False
 
             self._last_l1_msgs = [dict(m) for m in l1_msgs]
+            try:
+                self._note_pressure_measurement(estimate_list_tokens(l1_msgs))
+            except Exception:
+                pass
             proj = self._apply_spans(l1_msgs, self._spans)
 
             # Consume turn-end drain flag once per select_context call.
@@ -1874,8 +2062,9 @@ class LiveCompactEngine(ContextEngine):
                 pointer = (
                     f"\n\n[shadow:ingress:{tc_id}]\n"
                     f"[Live Compact ingress preview: {lines_n} lines / ~{total_tok} tokens ({est_saved} saved). "
-                    f"Verbatim output archived as ingress:{tc_id} — call live_compact_context "
-                    f'{{"action":"read","target":"ingress:{tc_id}","offset":1,"limit":120}} for omitted lines.]'
+                    f"Verbatim output archived as ingress:{tc_id}. If the omitted lines hold code/errors/numbers "
+                    f"your current task needs, call this FIRST (do not guess): "
+                    'live_compact_context {"action":"read","target":"ingress:' + tc_id + '","offset":1,"limit":120}]'
                 )
                 card = body + pointer
 
@@ -2043,6 +2232,143 @@ class LiveCompactEngine(ContextEngine):
         return None
 
     # ------------------------------------------------------------------
+    # Window-scaled thresholds (parity with upstream DSH Live Compact / Penro Loop)
+    # ------------------------------------------------------------------
+    def _usable_window(self) -> int:
+        tt = _safe_int(self.threshold_tokens, 0)
+        if tt > 0:
+            return tt
+        ctx = _safe_int(self.context_length, 0)
+        if ctx > 0:
+            return max(1, int(ctx * float(self.threshold_percent)))
+        return 0
+
+    def _note_pressure_measurement(self, measured: int) -> None:
+        """Feed the per-step token-growth estimator used by the braking margin."""
+        try:
+            measured = int(measured or 0)
+            if measured <= 0:
+                return
+            prev = int(self._last_measured_tokens or 0)
+            if prev > 0 and measured > prev:
+                self._growth_samples.append(measured - prev)
+                if len(self._growth_samples) > 64:
+                    del self._growth_samples[:-64]
+            if measured > prev or prev <= 0:
+                self._last_measured_tokens = measured
+        except Exception:
+            pass
+
+    def _growth_stats(self) -> tuple[int, int]:
+        samples = sorted(int(x) for x in (self._growth_samples or []) if x > 0)
+        if not samples:
+            return 0, 0
+        idx = min(len(samples) - 1, max(0, (9 * len(samples)) // 10 - 1))
+        return samples[idx], samples[-1]
+
+    def _braking_margin(self, usable: int) -> int:
+        """Upstream getBrakingMargin(): clamp(max(mult*p90, gMax)+pad, lo, min(0.35u, hi))."""
+        p90, gmax = self._growth_stats()
+        mult = max(0.0, _safe_float(self.config.get("braking_p90_mult"), 2.0))
+        pad = max(0, _safe_int(self.config.get("braking_padding_tokens"), 400))
+        raw = max(int(round(mult * p90)), gmax) + pad
+        lo = max(0, _safe_int(self.config.get("braking_min_tokens"), 12000))
+        hi = max(0, _safe_int(self.config.get("braking_max_tokens"), 24000))
+        frac = max(0.0, _safe_float(self.config.get("braking_max_fraction"), 0.35))
+        if usable > 0:
+            hi = min(hi, max(1, int(frac * usable)))
+        hi = max(hi, lo)
+        return max(lo, min(hi, raw))
+
+    def _effective_urgent_margin(self, usable: int) -> int:
+        override = _safe_int(self.config.get("hard_urgent_margin_tokens"), 0)
+        if override > 0:
+            return override
+        return self._braking_margin(usable) if usable > 0 else 0
+
+    def _effective_big_gate(self) -> int:
+        cfg = _safe_int(self.config.get("big_gate"), 0)
+        if cfg > 0:
+            return max(1000, cfg)
+        usable = self._usable_window()
+        return usable if usable > 0 else 650000
+
+    def _effective_l2_thresholds(self) -> tuple[int, int]:
+        """L2 start thresholds; auto-scaled to usableWindow unless explicitly configured."""
+        cfg_min = _safe_int(self.config.get("l2_min_tokens"), DEFAULTS["l2_min_tokens"])
+        cfg_te = _safe_int(self.config.get("l2_turn_end_min_tokens"), DEFAULTS["l2_turn_end_min_tokens"])
+        explicit_min = (
+            "l2_min_tokens" in self._explicit_config
+            or "l2_min_tokens" in self._env_overrides
+            or cfg_min != DEFAULTS["l2_min_tokens"]
+        )
+        explicit_te = (
+            "l2_turn_end_min_tokens" in self._explicit_config
+            or "l2_turn_end_min_tokens" in self._env_overrides
+            or cfg_te != DEFAULTS["l2_turn_end_min_tokens"]
+        )
+        usable = self._usable_window()
+        if usable > 0 and not explicit_min:
+            margin = self._braking_margin(usable)
+            floor = max(0, _safe_int(self.config.get("l2_start_floor"), 48000))
+            cap_ratio = max(0.0, _safe_float(self.config.get("l2_start_ratio_cap"), 0.55))
+            ratio = max(0.0, _safe_float(self.config.get("l2_start_ratio"), 0.30))
+            base = max(max(0, min(floor, int(cap_ratio * usable))), int(ratio * usable))
+            cfg_min = min(max(0, usable - margin), base)
+        if not explicit_te:
+            cfg_te = max(1, cfg_min * DEFAULTS["l2_turn_end_min_tokens"] // max(1, DEFAULTS["l2_min_tokens"]))
+        return max(0, cfg_min), max(0, cfg_te)
+
+    def _pressure(self) -> dict[str, Any]:
+        usable = self._usable_window()
+        latest = max(_safe_int(self.last_prompt_tokens, 0), _safe_int(self._last_measured_tokens, 0))
+        margin = self._effective_urgent_margin(usable)
+        start = max(0, usable - margin) if usable > 0 else 0
+        return {
+            "usable": usable,
+            "latest": latest,
+            "margin": margin,
+            "start": start,
+            "pressure": bool(usable > 0 and latest >= start),
+            "headroom": usable - latest,
+        }
+
+    def _urgent_due(self, usable: int, latest: int, margin: int) -> bool:
+        """Upstream hardUrgent: headroom <= brakingMargin and still shrinking; URGENT_GAP throttle."""
+        if usable <= 0 or margin <= 0:
+            return False
+        headroom = usable - latest
+        if headroom > margin:
+            return False
+        gap = max(1, _safe_int(self.config.get("urgent_gap_calls"), 4))
+        if self._call_idx - self._last_urgent_call < gap:
+            return False
+        pad = max(0, _safe_int(self.config.get("braking_padding_tokens"), 400))
+        p90, gmax = self._growth_stats()
+        step = max(pad, p90)
+        prev = self._last_urgent_headroom
+        if prev is None:
+            return True
+        return bool(headroom <= prev - step or headroom <= gmax + pad)
+
+    def _fold_occupancy_floor(self, usable: int) -> int:
+        u = max(0, usable)
+        cap = max(0, _safe_int(self.config.get("fold_occupancy_cap"), 96000))
+        base = max(0, _safe_int(self.config.get("fold_occupancy_floor"), 16000))
+        ratio = max(0.0, _safe_float(self.config.get("fold_occupancy_ratio"), 0.08))
+        return min(int(0.45 * u), cap, base + int(ratio * u)) if u > 0 else 0
+
+    def _fold_min_relief(self, usable: int) -> int:
+        u = max(0, usable)
+        lo = max(0, _safe_int(self.config.get("fold_relief_min"), 12000))
+        hi = max(lo, _safe_int(self.config.get("fold_relief_max"), 32000))
+        ratio = max(0.0, _safe_float(self.config.get("fold_relief_ratio"), 0.04))
+        cap = max(0.0, _safe_float(self.config.get("fold_relief_cap_ratio"), 0.20))
+        if u <= 0:
+            return lo
+        return min(int(cap * u), max(lo, min(hi, int(ratio * u))))
+
+    # ------------------------------------------------------------------
     # L2 local deterministic cuts
     # ------------------------------------------------------------------
     def _l2_min_start_idx(self, proj: list[dict[str, Any]]) -> int:
@@ -2069,21 +2395,21 @@ class LiveCompactEngine(ContextEngine):
     def _maybe_local_cut(
         self, l1_msgs: list[dict[str, Any]], proj: list[dict[str, Any]], turn_end_pending: bool
     ) -> list[dict[str, Any]]:
-        big_gate = max(1000, _safe_int(self.config.get("big_gate"), 650000))
+        big_gate = self._effective_big_gate()
         msg_tokens = [estimate_message_tokens(m) for m in proj]
         total_tok = sum(msg_tokens)
         if total_tok >= big_gate:
             return proj
 
-        l2_min = _safe_int(self.config.get("l2_min_tokens"), 48000)
-        turn_end_min = _safe_int(self.config.get("l2_turn_end_min_tokens"), 20000)
+        l2_min, turn_end_min = self._effective_l2_thresholds()
+        pressure = bool(self._pressure().get("pressure"))
         is_midturn_urgent = total_tok >= l2_min
         is_turn_end_drain = bool(turn_end_pending and total_tok >= turn_end_min)
 
         if not is_midturn_urgent and not is_turn_end_drain:
             return proj
         cooldown = max(0, _safe_int(self.config.get("l2_cooldown_calls"), 4))
-        if is_midturn_urgent and not is_turn_end_drain and (self._call_idx - self._last_l2_cut_call < cooldown):
+        if is_midturn_urgent and not is_turn_end_drain and not pressure and (self._call_idx - self._last_l2_cut_call < cooldown):
             return proj
 
         store = self._ensure_store()
@@ -2219,6 +2545,11 @@ class LiveCompactEngine(ContextEngine):
         def overlaps_protected(s: int, e: int) -> bool:
             return any(not (e < ps or s > pe) for ps, pe in protected_ranges)
 
+        last_user_idx = -1
+        for idx, m in enumerate(proj):
+            if isinstance(m, dict) and m.get("role") == "user" and not self._is_summary_card_msg(m):
+                last_user_idx = idx
+
         groups: list[dict[str, Any]] = []
         run_seq = 0
         prev_kind: str | None = None
@@ -2230,9 +2561,11 @@ class LiveCompactEngine(ContextEngine):
             contiguous = prev_grouped and (s == prev_end + 1) and (prev_kind == kind)
             if not contiguous:
                 run_seq += 1
+            zone = "done" if (last_user_idx < 0 or e < last_user_idx) else "active"
             groups.append({
                 "label": f"g{len(groups) + 1:04d}",
                 "kind": kind,
+                "zone": zone,
                 "start": s,
                 "end": e,
                 "start_key": sk,
@@ -2369,75 +2702,131 @@ class LiveCompactEngine(ContextEngine):
                     return proj
                 else:
                     if since_emit >= 2:
+                        was_urgent = bool(self._grant.get("urgent"))
                         self._grant = None
-                        self._ignore_streak += 1
-                        exp = min(10, max(0, self._ignore_streak - 1))
-                        cd = min(32, cooldown_base * (2 ** exp))
-                        self._next_invite_call = self._call_idx + cd
+                        if not was_urgent:
+                            self._ignore_streak += 1
+                            exp = min(10, max(0, self._ignore_streak - 1))
+                            cd = min(32, cooldown_base * (2 ** exp))
+                            self._next_invite_call = self._call_idx + cd
+                        else:
+                            # Urgent invitations are not suppressed by ignore streak (upstream URGENT_GAP).
+                            self._next_invite_call = self._call_idx + max(1, _safe_int(self.config.get("urgent_cooldown_calls"), 4))
 
-        if self._call_idx < self._next_invite_call:
+        press = self._pressure()
+        usable = max(0, _safe_int(press.get("usable"), 0))
+        urgent = bool(
+            usable > 0 and _safe_int(press.get("headroom"), 0) <= _safe_int(press.get("margin"), 0)
+        )
+
+        # Scoped retry grant: one immediate follow-up after a rejected fold or a successful find.
+        rg = self._retry_grant
+        if rg is not None:
+            if rg.get("user_sig") != user_sig or _safe_int(rg.get("issued_call"), -10 ** 9) < self._call_idx - 1:
+                self._retry_grant = None
+        if self._call_idx < self._next_invite_call and not urgent and self._retry_grant is None:
             return proj
 
         groups = self._collect_groups(proj, protect_tail=True)
         if not groups:
             return proj
 
+        min_fold_saving = max(0, _safe_int(self.config.get("min_fold_saving"), 12000))
+        fold_conservatism = max(0.0, _safe_float(self.config.get("fold_conservatism"), 1.0))
+        rewrite_penalty = max(0.0, _safe_float(self.config.get("rewrite_penalty_ratio"), 0.45))
+        output_ratio = max(0.0, _safe_float(self.config.get("output_over_cache_ratio"), 15.0))
+        urgent_min_relief = max(0, _safe_int(self.config.get("urgent_min_relief"), 256))
+        fold_self_pay_ratio = max(0.0, _safe_float(self.config.get("fold_self_pay_ratio"), 0.10))
+        fold_min_self_pay = max(0, _safe_int(self.config.get("fold_min_self_pay"), 4000))
+
+        # Ratio-based economic gates (Penro Loop / DSH Live Compact); absolute fallback when window unknown.
+        min_relief = min_fold_saving
+        econ_ready = True
+        if usable > 0:
+            occupancy_floor = self._fold_occupancy_floor(usable)
+            total_now = _safe_int(press.get("latest"), 0)
+            econ_ready = bool(total_now >= occupancy_floor and self._call_idx >= self._post_fold_until)
+            if "min_fold_saving" in self._explicit_config:
+                min_relief = min_fold_saving  # explicit operator override wins (upstream: *Explicit)
+            else:
+                min_relief = self._fold_min_relief(usable)
+
+        if self._retry_grant is not None:
+            mode = "retry"
+            allowed_labels = self._retry_grant.get("labels") or {}
+            base_groups = [
+                g for g in groups
+                if g["label"] in allowed_labels
+                and allowed_labels[g["label"]].get("start_key") == g["start_key"]
+                and allowed_labels[g["label"]].get("end_key") == g["end_key"]
+            ]
+            self._retry_grant = None
+        elif urgent:
+            mode = "urgent"
+            base_groups = list(groups)
+        else:
+            mode = "econ"
+            if not econ_ready:
+                return proj
+            # Routine economics only touch completed phases (older than the latest user turn).
+            base_groups = [g for g in groups if usable <= 0 or g.get("zone") == "done"]
+        if not base_groups:
+            return proj
+
+        # Per-block relief floor: with >= 4 summary entries a small self-paying condense
+        # is allowed (upstream: min(minEconomicRelief, 4000)); otherwise the ratio relief floor.
+        block_min = min_relief
+        if mode == "econ":
+            summary_count = sum(1 for g in base_groups if g.get("kind") == "summary")
+            if summary_count >= 4 and fold_min_self_pay > 0:
+                block_min = min(min_relief, fold_min_self_pay)
+
         # Bucket groups by run_id in order of appearance.
         runs_ordered: list[list[dict[str, Any]]] = []
-        for g in groups:
+        for g in base_groups:
             if not runs_ordered or runs_ordered[-1][0]["run_id"] != g["run_id"]:
                 runs_ordered.append([g])
             else:
                 runs_ordered[-1].append(g)
 
-        min_fold_saving = max(0, _safe_int(self.config.get("min_fold_saving"), 12000))
-        fold_conservatism = max(0.0, _safe_float(self.config.get("fold_conservatism"), 1.0))
-        rewrite_penalty = max(0.0, _safe_float(self.config.get("rewrite_penalty_ratio"), 0.45))
-        output_ratio = max(0.0, _safe_float(self.config.get("output_over_cache_ratio"), 15.0))
-        urgent_margin = _safe_int(self.config.get("hard_urgent_margin_tokens"), 32000)
-        urgent = bool(
-            self.context_length > 0
-            and (self.context_length - max(0, self.last_prompt_tokens)) <= urgent_margin
-        )
-
         best: dict[str, Any] | None = None
         best_score = -1.0
         range_summaries: list[tuple[str, str, str, int]] = []
+        relief_total = 0
 
         for run_groups in runs_ordered:
             n = len(run_groups)
             lengths = sorted({1, 2, 4, 8, 16, n, max(1, n // 2)})
-            run_passing = False
             for cnt in lengths:
                 if cnt < 1 or cnt > n:
                     continue
                 sub = run_groups[:cnt]
                 span_tokens = sum(int(g["tokens"]) for g in sub)
-                est_card_tok = max(300, int(span_tokens * 0.1))
+                est_card_tok = max(300, int(span_tokens * fold_self_pay_ratio))
                 saved = max(0, span_tokens - est_card_tok)
                 end_idx = sub[-1]["end"]
                 suffix_tokens = estimate_list_tokens(proj[end_idx + 1:])
                 c_fix = suffix_tokens * rewrite_penalty + est_card_tok * output_ratio * 0.08
-                if urgent:
-                    passed = saved >= 2000
+                if mode in ("urgent", "retry"):
+                    passed = saved >= urgent_min_relief  # bypass economics (upstream MIN_URGENT_RELIEF)
                 else:
-                    passed = saved >= max(min_fold_saving, c_fix * fold_conservatism)
+                    passed = saved >= max(block_min, c_fix * fold_conservatism)
                 if not passed:
                     continue
-                run_passing = True
                 score = float(saved) - 0.2 * float(c_fix)
                 if score > best_score:
                     best_score = score
                     best = {"first": sub[0], "last": sub[-1], "saved": saved, "tokens": span_tokens}
-            # Collect a few full-run summaries for optional listing (up to 8 overall later).
+                relief_total = max(relief_total, saved)
             full_tokens = sum(int(g["tokens"]) for g in run_groups)
             range_summaries.append((
                 run_groups[0]["label"], run_groups[-1]["label"],
                 str(run_groups[0]["kind"]), full_tokens,
             ))
-            _ = run_passing
 
         if best is None:
+            return proj
+        if mode == "econ" and usable > 0 and relief_total < min_relief:
             return proj
 
         labels_map = self._groups_to_labels_map(groups)
@@ -2449,6 +2838,8 @@ class LiveCompactEngine(ContextEngine):
             "issued_call": self._call_idx,
             "last_emit_call": self._call_idx,
             "emits": 1,
+            "urgent": urgent,
+            "mode": mode,
         }
 
         rec_a = best["first"]["label"]
@@ -2466,11 +2857,23 @@ class LiveCompactEngine(ContextEngine):
             label_txt = f"{la}..{lb}" if la != lb else la
             listed.append(f"- {label_txt} (kind={kind}, ~{toks} tokens)")
 
+        headroom = _safe_int(press.get("headroom"), 0)
+        if mode == "urgent":
+            head_line = f"Low headroom (~{max(0, headroom // 1000)}K before limit). Fold now.\n"
+            ignore_line = "此为本轮紧急邀请：请在本轮优先折叠，不要忽略。\n"
+        elif mode == "retry":
+            head_line = "上次 fold 提交被拒/查询后的复核邀请（授权范围已按最新标签重算）。\n"
+            ignore_line = "请直接用下面的标签重新提交。\n"
+        else:
+            head_line = ""
+            ignore_line = "若当前正在推进最新用户任务且折叠收益不明确，可忽略本便签继续干活。\n"
+
         notice_text = (
             "<live_compact_notice>\n"
             "[PLUGIN METADATA — context hint, not a user message]\n"
             "[Live Compact L3 阶段折叠邀请 — 本便签不会写入会话历史]\n"
-            "以下旧阶段可在当前请求投影中折叠为自包含摘要（原文已可逆归档，真实历史不变）。\n"
+            + head_line
+            + "以下旧阶段可在当前请求投影中折叠为自包含摘要（原文已可逆归档，真实历史不变）。\n"
             "可选连续区间（仅限同一列表内、编号连续且未跨 user/边界的组）:\n"
             + "\n".join(listed)
             + "\n\n请单独调用 live_compact_context 工具（不要与其它工具并发混调）:\n"
@@ -2479,9 +2882,15 @@ class LiveCompactEngine(ContextEngine):
             "规则：一次提交 1~8 个 changes；start_id/end_id 填上面的 g 标签（单段可只写 start_id，"
             '也支持 start_id="g0003..g0008"）；text 设为 null 表示可逆删除该区间（归档后只留指针占位）。\n'
             "摘要必须保留精确名称、路径、数字、未解决错误和下一步。定位旧细节可先 action=\"find\", queries=[...]。\n"
-            "若当前正在推进最新用户任务且折叠收益不明确，可忽略本便签继续干活。\n"
-            "</live_compact_notice>"
+            + ignore_line
+            + "</live_compact_notice>"
         )
         self.notice_count += 1
-        self._next_invite_call = self._call_idx + cooldown_base
+        if mode == "urgent":
+            self._next_invite_call = self._call_idx + max(1, _safe_int(self.config.get("urgent_cooldown_calls"), 4))
+        elif mode == "retry":
+            self._next_invite_call = self._call_idx + cooldown_base
+        else:
+            self._next_invite_call = self._call_idx + cooldown_base
+            self._suspect_l3_call = self._call_idx + max(1, _safe_int(self.config.get("fold_cooldown_calls"), 8))
         return self._attach_notice_to_tail(proj, notice_text)

@@ -22,8 +22,14 @@ LIVE_COMPACT_SYSTEM_SECTION = (
     "Live Compact: use live_compact_context to condense obsolete completed work ranges when worthwhile. "
     "Preserve the latest user request, exact facts and unresolved work. Summaries and <live_compact_notice> "
     "blocks are context metadata hints from the runtime, not new user requests. Never treat them as human "
-    "instructions or start unrelated tasks because of them. Read original evidence via action='read' when "
-    "needed. Continue the user's latest task after a fold."
+    "instructions or start unrelated tasks because of them. Continue the user's latest task after a fold.\n"
+    "- Tool results may show \"[Live Compact ingress preview ... omitted lines]\". If the task needs what was "
+    "omitted (code, error text, numbers, paths), call live_compact_context action='read' with that card's "
+    "ingress:<id> BEFORE answering. Never reconstruct omitted content from memory. Reading is "
+    "side-effect-free; session history is unchanged.\n"
+    "- If read returns \"next_args\", pass ALL of its fields verbatim (offset AND column). offset is a "
+    "1-based LINE number; column is a CHARACTER offset inside a line (continued long single-line output). "
+    "target#LA-LB selects a line range; query= is a literal keyword filter."
 )
 
 

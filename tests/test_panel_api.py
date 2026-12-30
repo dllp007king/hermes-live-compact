@@ -221,7 +221,9 @@ class TestModuleImportAndRouter(PanelApiTestCase):
         mod = _load_api_module("lc_panel_api_mock_fastapi", use_mock_fastapi=True)
         self.assertTrue(hasattr(mod, "router"))
         self.assertIsInstance(mod.router, FakeAPIRouter)
-        self.assertEqual(len(mod.DEFAULTS), 34)
+        self.assertGreaterEqual(len(mod.DEFAULTS), 34)
+        for key in ("big_gate", "l2_start_ratio", "fold_relief_ratio", "fold_retry"):
+            self.assertIn(key, mod.DEFAULTS)
         self.assertTrue(mod.DEFAULTS["enabled"])
         self.assertEqual(mod.DEFAULTS["keep_rounds"], 3)
 

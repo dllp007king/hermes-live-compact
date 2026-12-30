@@ -7,7 +7,7 @@
 #   如果你的 config.yaml 已经有 `context:` 块，请合并键，不要重复写两个顶层 `context:`。
 #   修改 config.yaml 后必须重启 Hermes（CLI 重开 / gateway 重启）才会生效。
 #
-# 注意：下面的细粒度默认值与 engine.py 中 DEFAULTS 字典（共 34 个键）100% 对齐。
+# 注意：下面的细粒度默认值与 engine.py 中 DEFAULTS 字典（共 56 个键）100% 对齐。
 # 代码只合并 `k in DEFAULTS` 的配置键；未在 DEFAULTS 中的键（例如 `shadow_root` 别名）
 # 写在 YAML 里会被静默忽略。
 # ==============================================================================
@@ -54,7 +54,7 @@ context:
   #   2. 若 `context.live_compact` 不是字典，回退尝试顶层 `live_compact:` 字典块；
   #   3. 仅合并 `k in DEFAULTS` 且不在构造函数显式 config 字典中的键（值原样使用，不做类型强转）。
   #
-  # 下面给出全部 34 个默认配置键（全部注释掉，保持引擎内置默认）。
+  # 下面给出全部 56 个默认配置键（全部注释掉，保持引擎内置默认）。
   # 需要修改哪一项，就把对应行开头的 `# ` 去掉，并放在 context: -> live_compact: 下。
   # ------------------------------------------------------------------------------
 
@@ -97,16 +97,41 @@ context:
   # chunk_min: 1000               # int，非轮中紧急状态（total_tok < l2_min_tokens）下切割的最小净省 token 数
   # chunk_max: 32000              # int，单次贪心拼接相邻工具轮的最大 token 数（下限 max(256, v)）
   # l2_cross_user: false          # bool，仅当 engine_mode="cloud" 且设为 true 时允许越过最后一条真实用户消息向左切
-  # big_gate: 650000              # int，total_tok >= big_gate（下限 max(1000, v)）后不再 L2 小切，交给 L4 处理
+  # big_gate: 0                   # int，0 = auto（= 可用窗口 usable，L2 一直工作到 L4 线前）；>0 显式绝对停切线（下限 max(1000, v)）
   #
   # --- L3 阶段折叠（7 个键；Penro 缓存经济学，邀请模型在当前轮搭车提交摘要，不额外发 LLM 摘要请求）---
   # stage_fold: true              # bool，开启 L3 阶段折叠（在当次请求消息末尾临时追加 <live_compact_notice>，不入库）
   # fold_conservatism: 1.0        # float，折叠保守度系数，乘在 c_fix 上（下限 max(0.0, v)）
   # rewrite_penalty_ratio: 0.45   # float，折叠点后后缀缓存重写惩罚系数（c_fix = suffix_tokens*ratio + est_card_tok*output_over_cache_ratio*0.08）
-  # min_fold_saving: 12000        # int，普通模式经济门槛下限：saved >= max(min_fold_saving, c_fix * fold_conservatism)
+  # min_fold_saving: 12000        # int，显式配置时作为普通档门槛下限（覆盖窗口比例公式）；未显式配置(默认)时按 useful 窗口自动缩放
   # fold_cooldown_calls: 8        # int，折叠邀请基础冷却调用次数；忽略提醒后冷却按 2 倍退避（上限 32 次）
-  # hard_urgent_margin_tokens: 32000 # int，距模型窗口剩余空间 <= 该值时进入 urgent 模式（邀请门槛放宽为 saved >= 2000）
+  # hard_urgent_margin_tokens: 0   # int，0 = auto（上游 brakingMargin：clamp(max(2*p90,gMax)+400, 12000, min(0.35*usable, 24000))）；>0 固定绝对紧急余量
   # fold_max_chars: 32000         # int，单段折叠摘要的最大字符数（代码下限 max(256, v)）
+  #
+  # --- 窗口比例缩放 / 压力区强制放行（12 个新键，对齐上游 DSH Live Compact + Penro Loop）---
+  # l2_start_ratio: 0.3           # float，L2 起线比例：0.30*usable（与 l2_start_floor 取大，再受 l2_start_ratio_cap*usable 封顶）
+  # l2_start_ratio_cap: 0.55      # float，小窗口起线封顶比例（min(48000, 0.55*usable)）
+  # l2_start_floor: 48000         # int，L2 起线绝对下限（200k 窗口下 0.30*160000=48000，与旧默认一致）
+  # braking_p90_mult: 2.0         # float，brakingMargin 取 p90 步增长倍数
+  # braking_padding_tokens: 400   # int，brakingMargin 的用户轮 padding
+  # braking_min_tokens: 12000     # int，brakingMargin 下限（= readHardCap）
+  # braking_max_tokens: 24000     # int，brakingMargin 上限（= 2*readHardCap）
+  # braking_max_fraction: 0.35    # float，小窗口下 brakingMargin 不超过 0.35*usable
+  # urgent_gap_calls: 4           # int，两次 urgent 邀请最小间隔调用数
+  # urgent_cooldown_calls: 4      # int，urgent 邀请冷却（与 urgent_gap_calls 配合）
+  # urgent_min_relief: 256        # int，urgent/retry 档绕过经济门槛后的最小净省（上游 MIN_URGENT_RELIEF）
+  # post_l3_gap_calls: 4          # int，紧邻已有 span 的后续 L3 邀请最小间隔
+  # fold_occupancy_floor: 16000   # int，L3 常规档占位门槛基数：latest >= min(0.45u, 96000, 16000+0.08u)
+  # fold_occupancy_ratio: 0.08    # float，占位门槛的窗口比例
+  # fold_occupancy_cap: 96000     # int，占位门槛硬上限
+  # fold_relief_ratio: 0.04       # float，常规档 minRelief = min(0.20u, clamp(12000, 32000, 0.04u))
+  # fold_relief_cap_ratio: 0.20   # float，minRelief 的窗口比例上限
+  # fold_relief_min: 12000        # int，minRelief 下限
+  # fold_relief_max: 32000        # int，minRelief 上限
+  # fold_self_pay_ratio: 0.10     # float，每个 range 自付预期摘要成本比例（expected summary tokens）
+  # fold_min_self_pay: 4000       # int，自付门槛绝对下限（summaryCount>=4 时放宽）
+  # fold_retry: true              # bool，fold 校验失败/ find 后发一次 scoped retry 邀请（只含失败/命中的标签）
+  # post_fold_gap_calls: 8        # int，fold 成功后常规档静默调用数
   #
   # --- L4 官方物理窗口兜底（3 个键；should_compress + compress -> stock_compressor()）---
   # threshold_percent: 0.8        # float，触发 L4 的窗口比例阈值（threshold_tokens 未显式设 >0 时：有效窗口 × 该比例）

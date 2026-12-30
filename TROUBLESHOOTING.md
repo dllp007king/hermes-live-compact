@@ -270,7 +270,7 @@ python3 "$HERMES_HOME/plugins/live_compact/diagnose.py" --hermes-home "$HERMES_H
    - 默认 `l2_min_tokens: 48000`（轮中需上下文 ≥4.8 万 token 才切，且单次净省需 ≥8,000、保留最近 `keep_rounds: 3` 轮、刀口必须在已有卡片右边单调右移）；
    - 轮末 drain 默认 `l2_turn_end_min_tokens: 20000`（一轮结束后超过 2 万且找到符合条件的干净工具轮才切）。小对话上下文只有几千 token 时，L2 本来就不该切。
 3. **L3 阶段折叠（`<live_compact_notice>`）按缓存经济学回本才发**：
-   默认 `min_fold_saving: 12000`（折叠区间净省至少 1.2 万 token 才邀请），且有 `fold_cooldown_calls: 8` 次调用冷却。用户不让模型执行 `fold`（模型自己判断不想折）也不算故障。
+   默认门槛不是写死 12000：未显式配置 `min_fold_saving` 时按可用窗口 `usable = threshold_tokens` 缩放，`min_relief = min(0.20*usable, clamp(12000, 32000, 0.04*usable))`（200k 窗 12,000；1M 窗 32,000），且常规档还要过占位门槛 `latest >= min(0.45*usable, 96000, 16000+0.08*usable)`，并有 `fold_cooldown_calls: 8` 次调用冷却；fold 成功后还有 `post_fold_gap_calls: 8` 静默期。模型自己判断不想折不算故障。
 4. **会话被面板 Freeze 了**：运行 `diagnose.py` 查看是否报 `SESSION_FROZEN_BY_PANEL`；或者在 `<shadow>/<session>/panel-overrides.json` 中检查 `"freeze": true`。
 5. **想调得更激进**（用户明确要求更早、更狠地压时，才推荐改这些，不要擅自调）：
    - `context.live_compact.l2_min_tokens: 24000`（降低轮中小切门槛）

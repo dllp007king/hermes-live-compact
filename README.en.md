@@ -146,7 +146,7 @@ Zero model calls. Only complete, closed tool rounds are cuttable; the last `keep
 
 ### L3: Stage fold (`stage_fold`, Penro cache economics)
 
-The model folds on the current turn (no extra summary request). A fold is only offered when the expected cache saving covers the rewrite cost (`min_fold_saving`, default 12,000 tokens). Folding archives the original first, then replaces the range with the model's summary plus a `[fold-span:<id>]` pointer. `text: null` deletes reversibly (`<live_compact_deleted/>`). Folds never touch the L4 `compression_count` counter.
+The model folds on the current turn (no extra summary request). A fold is only offered when the expected cache saving covers the rewrite cost, with thresholds scaled to the usable window (`usable = threshold_tokens`): routine invitations cap at `min(0.20*usable, clamp(12000, 32000, 0.04*usable))` and only touch completed phases (groups before the latest real user turn); when the remaining headroom drops to the upstream `brakingMargin` (`clamp(max(2*gP90, gMax)+400, 12000, min(0.35*usable, 24000))`) the invitation switches to urgent mode, bypasses the economics (net saving >= 256) and may repeat once per step. Folding archives the original first, then replaces the range with the model's summary plus a `[fold-span:<id>]` pointer. `text: null` deletes reversibly (`<live_compact_deleted/>`). Folds never touch the L4 `compression_count` counter.
 
 ### L4: Physical-window fallback (Official Fallback)
 
@@ -186,7 +186,7 @@ Result: message count unchanged, user–tool pairing unchanged, identical wire b
 
 ## Configuration Reference
 
-All 34 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under `context.live_compact:`. Highlights:
+All 57 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under `context.live_compact:`. Highlights:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -195,11 +195,21 @@ All 34 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under 
 | `ingress_preview_tokens` | `650` | Preview card token budget |
 | `ingress_large_chars` | `200000` | Hard offload threshold (chars) |
 | `local_cut` | `true` | L2 on/off |
-| `l2_min_tokens` | `48000` | Mid-turn cut threshold |
-| `l2_turn_end_min_tokens` | `20000` | Turn-end cut threshold |
+| `l2_min_tokens` | `48000` | Mid-turn cut threshold (0 = auto, scales with usable window) |
+| `l2_turn_end_min_tokens` | `20000` | Turn-end cut threshold (0 = auto) |
+| `l2_start_ratio` | `0.30` | Auto L2 start as a fraction of the usable window (upstream `hybridL2Start`) |
+| `l2_start_ratio_cap` | `0.55` | Relative cap used inside `hybridL2Start` |
+| `big_gate` | `0` | Absolute L2 stop line; `0` = follow the usable window (L4 threshold) |
 | `keep_rounds` | `3` | Complete rounds always kept verbatim at the tail |
 | `stage_fold` | `true` | L3 on/off |
-| `min_fold_saving` | `12000` | Minimum expected saving to offer a fold |
+| `min_fold_saving` | `12000` | Explicit override of the routine fold saving threshold (0 = ratio-based) |
+| `fold_relief_ratio` | `0.04` | Routine relief floor as a fraction of the usable window (clamped 12k-32k) |
+| `fold_occupancy_floor` | `16000` | Occupancy floor: `min(0.45u, cap, floor + ratio*u)` base |
+| `fold_retry` | `true` | One scoped re-invitation after a rejected fold / successful `find` |
+| `urgent_gap_calls` | `4` | Minimum call gap between urgent invitations |
+| `urgent_min_relief` | `256` | Net-saving floor for urgent/retry folds (economics bypassed) |
+| `braking_min_tokens` | `12000` | Braking margin lower bound |
+| `braking_max_tokens` | `24000` | Braking margin upper bound (also capped at 0.35u) |
 | `rewrite_over_cache_ratio` | `4.0` | Penro cache-economics coefficient |
 | `output_over_cache_ratio` | `15.0` | Penro output-cost coefficient |
 | `threshold_percent` | `0.8` | L4 trigger as a fraction of the context window |

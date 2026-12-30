@@ -436,4 +436,17 @@ def paginate_text(
                     result["hit"] = {"line": ln, "column": pos, "text": raw_line[lo:hi]}
                     break
             result["hint"] = "No match in this slice; use read with target#LA-LB or nextOffset / specific query."
+    if result.get("nextOffset") is not None:
+        # Copy-pasteable continuation: models routinely pass only offset and forget the
+        # column, which restarts a long-line search at column 0 and loops forever.
+        next_args: dict[str, Any] = {"offset": result["nextOffset"]}
+        if result.get("nextColumn") is not None:
+            next_args["column"] = result["nextColumn"]
+        if q:
+            next_args["query"] = q
+        result["next_args"] = next_args
+        hint = "Next page: pass ALL of next_args verbatim"
+        if "column" in next_args:
+            hint += f" (offset={next_args['offset']} AND column={next_args['column']})"
+        result["hint"] = hint
     return result

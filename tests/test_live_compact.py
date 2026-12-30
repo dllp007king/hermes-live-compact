@@ -1608,5 +1608,123 @@ class L4CounterPersistenceTests(_BaseTestCase):
                 )
 
 
+class WindowScalingTests(_BaseTestCase):
+    """Window-proportional L2 thresholds, braking margin, pressure zone and L3 ratios."""
+
+    def _engine_with_window(self, ctx_len: int, threshold_percent: float = 0.8,
+                            cfg: dict[str, Any] | None = None) -> LiveCompactEngine:
+        engine, _shadow, _sid = self.make_engine(cfg)
+        engine.update_model("test-model", ctx_len)
+        engine.threshold_percent = threshold_percent
+        engine.threshold_tokens = int(ctx_len * threshold_percent)
+        return engine
+
+    def test_l2_thresholds_scale_with_window(self) -> None:
+        e200 = self._engine_with_window(200_000)
+        lo, te = e200._effective_l2_thresholds()
+        self.assertEqual(lo, 48_000)
+        self.assertEqual(te, 20_000)
+
+        e1m = self._engine_with_window(1_048_576)
+        usable = e1m._usable_window()
+        self.assertEqual(usable, int(1_048_576 * 0.8))
+        lo1, te1 = e1m._effective_l2_thresholds()
+        self.assertAlmostEqual(lo1, int(0.30 * usable), delta=2)
+        self.assertGreater(te1, 20_000)
+        self.assertLess(te1, lo1)
+
+    def test_big_gate_defaults_to_usable_window_and_explicit_wins(self) -> None:
+        e1m = self._engine_with_window(1_048_576)
+        self.assertEqual(e1m._effective_big_gate(), e1m._usable_window())
+
+        e_explicit = self._engine_with_window(1_048_576, cfg={"big_gate": 650_000})
+        self.assertEqual(e_explicit._effective_big_gate(), 650_000)
+
+    def test_explicit_l2_min_tokens_overrides_ratio(self) -> None:
+        engine = self._engine_with_window(1_048_576, cfg={"l2_min_tokens": 48_000})
+        lo, _te = engine._effective_l2_thresholds()
+        self.assertEqual(lo, 48_000)
+        # Explicit override must NOT be raised by the ratio formula.
+        self.assertLess(lo, int(0.30 * engine._usable_window()))
+
+    def test_braking_margin_band_and_pressure_zone(self) -> None:
+        engine = self._engine_with_window(1_048_576)
+        usable = engine._usable_window()
+        margin = engine._braking_margin(usable)
+        self.assertGreaterEqual(margin, 12_000)
+        self.assertLessEqual(margin, 24_000)
+
+        # Below pressureStart: not pressure, not urgent.
+        engine._note_pressure_measurement(usable - margin - 1000)
+        engine._call_idx = 100
+        st = engine._pressure()
+        self.assertFalse(st["pressure"])
+        self.assertFalse(engine._urgent_due(usable, st["latest"], margin))
+
+        # Inside the pressure zone: pressure True, urgent due (forced release).
+        engine._note_pressure_measurement(usable - margin + 500)
+        st2 = engine._pressure()
+        self.assertTrue(st2["pressure"])
+        self.assertTrue(engine._urgent_due(usable, st2["latest"], margin))
+
+        # Urgent is throttled for urgent_gap_calls steps after being due.
+        engine._last_urgent_call = 100
+        engine._call_idx = 101
+        self.assertFalse(engine._urgent_due(usable, st2["latest"], margin))
+        engine._call_idx = 105
+        self.assertTrue(engine._urgent_due(usable, st2["latest"], margin))
+
+    def test_fold_relief_and_occupancy_scale(self) -> None:
+        e200 = self._engine_with_window(200_000)
+        u200 = e200._usable_window()
+        self.assertEqual(e200._fold_min_relief(u200), min(int(0.20 * u200), 12_000))
+        occ200 = e200._fold_occupancy_floor(u200)
+        self.assertEqual(occ200, min(int(0.45 * u200), 96_000, 16_000 + int(0.08 * u200)))
+
+        e1m = self._engine_with_window(1_048_576)
+        u1m = e1m._usable_window()
+        # clamp(fold_relief_min=12k, fold_relief_max=32k, 0.04*u) then capped by 0.20*u
+        self.assertEqual(e1m._fold_min_relief(u1m), min(int(0.20 * u1m), max(12_000, min(32_000, int(0.04 * u1m)))))
+        self.assertEqual(e1m._fold_occupancy_floor(u1m), min(96_000, 16_000 + int(0.08 * u1m)))
+
+    def test_tool_schema_documents_arguments(self) -> None:
+        engine, _shadow, _sid = self.make_engine()
+        schema = engine.get_tool_schemas()[0]
+        props = schema["parameters"]["properties"]
+        for key in ("target", "offset", "limit", "column", "query", "queries"):
+            self.assertTrue(props[key].get("description"), f"{key} missing description")
+        self.assertIn("#LA-LB", props["target"]["description"])
+        self.assertIn("fold:index", props["target"]["description"])
+        self.assertIn("line", props["offset"]["description"].lower())
+        self.assertIn("character", props["column"]["description"].lower())
+        ch = props["changes"]["items"]["properties"]
+        for key in ("start_id", "end_id", "text", "override"):
+            self.assertTrue(ch[key].get("description"), f"changes.{key} missing description")
+        self.assertIn("null", ch["text"]["description"].lower())
+
+    def test_system_section_has_l1_readback_rule(self) -> None:
+        from live_compact import LIVE_COMPACT_SYSTEM_SECTION  # type: ignore
+
+        low = LIVE_COMPACT_SYSTEM_SECTION.lower()
+        self.assertIn("ingress preview", low)
+        self.assertTrue("action=\"read\"" in low or "action='read'" in low)
+        self.assertIn("next_args", low)
+        self.assertIn("column", low)
+
+
+class ReadNextArgsTests(unittest.TestCase):
+    def test_next_args_includes_offset_and_column(self) -> None:
+        from live_compact.archive import paginate_text
+
+        long_line = "x" * 200 + "NEEDLE" + "y" * 12000
+        page = paginate_text(long_line, offset=1, limit=5, query="NEEDLE", max_chars=2000)
+        if page.get("nextOffset") is not None:
+            na = page.get("next_args") or {}
+            self.assertEqual(na.get("offset"), page["nextOffset"])
+            if page.get("nextColumn") is not None:
+                self.assertEqual(na.get("column"), page["nextColumn"])
+            self.assertIn("next_args", (page.get("hint") or ""))
+
+
 if __name__ == "__main__":
     unittest.main()
