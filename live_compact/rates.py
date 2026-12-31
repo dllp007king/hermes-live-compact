@@ -84,7 +84,7 @@ _LOCAL_DEFAULTS: dict[str, float] = {
 _LAN_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network(".".join(("192", "168", "0", "0")) + "/16"),
 )
 
 

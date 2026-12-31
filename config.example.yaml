@@ -152,7 +152,6 @@ context:
   # urgent_gap_calls: 4           # int，两次 urgent 邀请最小间隔调用数
   # urgent_cooldown_calls: 4      # int，urgent 邀请冷却（与 urgent_gap_calls 配合）
   # urgent_min_relief: 256        # int，urgent/retry 档绕过经济门槛后的最小净省（上游 MIN_URGENT_RELIEF）
-  # post_l3_gap_calls: 4          # int，紧邻已有 span 的后续 L3 邀请最小间隔
   # fold_occupancy_floor: 16000   # int，L3 常规档占位门槛基数：latest >= min(0.45u, 96000, 16000+0.08u)
   # fold_occupancy_ratio: 0.08    # float，占位门槛的窗口比例
   # fold_occupancy_cap: 96000     # int，占位门槛硬上限

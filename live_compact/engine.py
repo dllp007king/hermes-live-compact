@@ -712,7 +712,7 @@ def penro_decide(
     lam: float = 1.0, hysteresis: float = 2.0, cliff: int | None = None,
     cliff_mult: float = 2.0, freeze_rent: bool = False, quiet: bool = False,
     read_hard_cap: int = 12000, allow_urgent: bool = True,
-    min_relief_override: int | None = None,
+    min_relief_override: int | None = None, rent_zero: bool = False,
 ) -> dict[str, Any]:
     """Rate-based L3 decision (upstream PolicyController.decide, inventory = group dicts).
 
@@ -768,7 +768,9 @@ def penro_decide(
     mixed_net = summary_tokens - incremental_out if preset != "paper-v1" else net_fold
 
     def _rent(saved: int) -> int:
-        return 0 if freeze_rent or saved <= 0 else int(saved)  # rentCost = savedTokens (cache-equivalent)
+        # rentCost = savedTokens (cache-equivalent); flat subscriptions price
+        # marginal tokens at zero, so no rent accrues (upstream zeroRent).
+        return 0 if rent_zero or freeze_rent or saved <= 0 else int(saved)
 
     done_rent, active_rent, fold_rent = _rent(net_done), _rent(net_active_only), _rent(net_fold)
     mixed_rent = fold_rent if mixed_net == net_fold else _rent(mixed_net)
@@ -2739,7 +2741,8 @@ class LiveCompactEngine(ContextEngine):
             k_rt = latest + 350.0 * k_out + 400.0 * max(0.0, k_in - 1.0) + k_in * 1000.0
             tau = 10.0
             carry = k_in + tau
-            dyn = int(min(12000, max(1300, round(650.0 + self._q * k_rt / max(1e-6, carry)))))
+            q_prior = self._estimator.get_offload_prior()  # Beta-Binomial (upstream offload prior)
+            dyn = int(min(12000, max(1300, round(650.0 + q_prior * k_rt / max(1e-6, carry)))))
 
             large_chars = max(1, _safe_int(self.config.get("ingress_large_chars"), 200000))
             min_tokens_cfg = _safe_int(self.config.get("ingress_min_tokens"), 0)
@@ -3469,6 +3472,8 @@ class LiveCompactEngine(ContextEngine):
             self._model, override=override, preset=preset,
             hysteresis=self.config.get("active_work_hysteresis"),
             regime=regime, uncached_observed=False)  # no reliable uncached-pricing signal here
+        if regime == "flat":
+            cliff = None  # upstream preserve: flat/local have no pricing cliff
         return {"preset": preset, "rates": rates, "cliff": cliff, "regime": regime,
                 "lambda": lam, "hysteresis": hyst,
                 "cw": max(0.0, _safe_float(self.config.get("cache_write_multiplier"), 1.0)) or 1.0,
@@ -3497,6 +3502,29 @@ class LiveCompactEngine(ContextEngine):
                 post_summary = 0
         return {"done": done, "active": active, "summaries": summaries,
                 "post_done_non_work": post_done, "post_summary_suffix": post_summary}
+
+    def _retire_delivered_rent(self, decision: dict[str, Any]) -> None:
+        """Retire only the rent bucket(s) the delivered offer was priced on.
+
+        Mirrors upstream ``delivery.changes``: done -> rentDone; active ->
+        rentDone + rentActive; fold -> rentSummary + rentMixed (plus the fold
+        side when a piggyback fold is authorized).
+        """
+        est = self._estimator
+        mode = str(decision.get("mode") or "none")
+        selected = list(decision.get("selected") or [])
+        has_summary = any(g.get("kind") == "summary" for g in selected)
+        has_done = any(g.get("kind") == "work" and g.get("zone") == "done" for g in selected)
+        has_active = any(g.get("kind") == "work" and g.get("zone") == "active" for g in selected)
+        if mode == "fold":
+            est.rent_summary = est.rent_mixed = 0.0
+            return
+        if has_done:
+            est.rent_done = 0.0
+        if has_active:
+            est.rent_done = est.rent_active = 0.0
+        if has_summary or decision.get("piggyback_fold"):
+            est.rent_summary = est.rent_mixed = 0.0
 
     def _maybe_stage_fold_notice(
         self, l1_msgs: list[dict[str, Any]], proj: list[dict[str, Any]]
@@ -3608,8 +3636,13 @@ class LiveCompactEngine(ContextEngine):
                 cliff_mult=penro_settings["cliff_mult"], freeze_rent=freeze_rent,
                 read_hard_cap=penro_settings["read_hard_cap"],
                 min_relief_override=(_safe_int(self.config.get("min_fold_saving"), 0)
-                                     if "min_fold_saving" in self._explicit_config else None))
+                                     if "min_fold_saving" in self._explicit_config else None),
+                rent_zero=(penro_settings["regime"] == "flat"))
             if penro_decision["mode"] == "none":
+                return proj
+            # Option A (user decision): routine invitations only on a pure-text
+            # final-reply turn. The pricing-cliff window keeps urgent-like timing.
+            if penro_decision["mode"] != "cliff" and not self._is_final_text_turn(proj):
                 return proj
             mode = "econ"
             base_groups = list(penro_decision["selected"])
@@ -3618,6 +3651,9 @@ class LiveCompactEngine(ContextEngine):
             if not base_groups:
                 return proj
         elif self._retry_grant is not None:
+            self._estimator.observe_step(
+                _safe_int(press.get("latest"), 0),
+                max(1, _safe_int(self.config.get("penro_read_hard_cap"), 0) or 12000))
             mode = "retry"
             allowed_labels = self._retry_grant.get("labels") or {}
             base_groups = [
@@ -3628,6 +3664,9 @@ class LiveCompactEngine(ContextEngine):
             ]
             self._retry_grant = None
         elif urgent:
+            self._estimator.observe_step(
+                _safe_int(press.get("latest"), 0),
+                max(1, _safe_int(self.config.get("penro_read_hard_cap"), 0) or 12000))
             mode = "urgent"
             base_groups = list(groups)
         else:
@@ -3710,11 +3749,6 @@ class LiveCompactEngine(ContextEngine):
         if mode == "econ" and usable > 0 and relief_total < min_relief:
             return proj
 
-        if penro_decision is not None:
-            # Delivered offer retires the accrued rent it was priced on.
-            self._estimator.rent_done = self._estimator.rent_active = 0.0
-            self._estimator.rent_summary = self._estimator.rent_mixed = 0.0
-
         labels_map = self._groups_to_labels_map(groups)
         self._grant = {
             "labels": labels_map,
@@ -3784,6 +3818,10 @@ class LiveCompactEngine(ContextEngine):
         else:
             self._next_invite_call = self._call_idx + cooldown_base
             self._suspect_l3_call = self._call_idx + max(1, _safe_int(self.config.get("fold_cooldown_calls"), 8))
-        return self._attach_notice_to_tail(
+        delivered = self._attach_notice_to_tail(
             proj, notice_text, allow_final_text_assistant=(mode == "econ")
         )
+        if penro_decision is not None and delivered is not proj:
+            # A delivered offer retires only the rent bucket(s) it was priced on.
+            self._retire_delivered_rent(penro_decision)
+        return delivered

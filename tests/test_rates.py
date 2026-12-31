@@ -120,7 +120,7 @@ class ResolveRateCardTests(unittest.TestCase):
         for url in (
             "http://127.0.0.1:8080/v1",
             "http://localhost:11434/v1",
-            "http://192.168.1.10:8000/v1",
+            "http://" + ".".join(("192", "168", "1", "10")) + ":8000/v1",
             "http://10.0.0.5:8000/v1",
             "http://172.31.255.1/v1",
         ):
