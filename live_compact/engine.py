@@ -337,6 +337,7 @@ class LiveCompactEngine(ContextEngine):
         self.l2_cut_count = 0
         self.l2_saved_tokens = 0
         self.l3_fold_count = 0
+        self.fold_call_count = 0
         self.l3_saved_tokens = 0
         self.notice_count = 0
 
@@ -476,6 +477,7 @@ class LiveCompactEngine(ContextEngine):
                 "l2_cut_count": self.l2_cut_count,
                 "l2_saved_tokens": self.l2_saved_tokens,
                 "l3_fold_count": self.l3_fold_count,
+                "fold_call_count": self.fold_call_count,
                 "l3_saved_tokens": self.l3_saved_tokens,
                 "compression_count": self.compression_count,
                 "notice_count": self.notice_count,
@@ -850,6 +852,7 @@ class LiveCompactEngine(ContextEngine):
                     self.l2_cut_count = _safe_int(counters.get("l2_cut_count"), self.l2_cut_count)
                     self.l2_saved_tokens = _safe_int(counters.get("l2_saved_tokens"), self.l2_saved_tokens)
                     self.l3_fold_count = _safe_int(counters.get("l3_fold_count"), self.l3_fold_count)
+                    self.fold_call_count = _safe_int(counters.get("fold_call_count"), 0)
                     self.l3_saved_tokens = _safe_int(counters.get("l3_saved_tokens"), self.l3_saved_tokens)
                     self.compression_count = _safe_int(counters.get("compression_count"), self.compression_count)
                     self.notice_count = _safe_int(counters.get("notice_count"), self.notice_count)
@@ -894,6 +897,7 @@ class LiveCompactEngine(ContextEngine):
             self.l2_cut_count = 0
             self.l2_saved_tokens = 0
             self.l3_fold_count = 0
+            self.fold_call_count = 0
             self.l3_saved_tokens = 0
             self.notice_count = 0
 
@@ -932,6 +936,7 @@ class LiveCompactEngine(ContextEngine):
             new.l2_cut_count = self.l2_cut_count
             new.l2_saved_tokens = self.l2_saved_tokens
             new.l3_fold_count = self.l3_fold_count
+            new.fold_call_count = self.fold_call_count
             new.l3_saved_tokens = self.l3_saved_tokens
             new.notice_count = self.notice_count
 
@@ -976,6 +981,7 @@ class LiveCompactEngine(ContextEngine):
                 "l2_cuts": self.l2_cut_count,
                 "l2_saved_tokens": self.l2_saved_tokens,
                 "l3_folds": self.l3_fold_count,
+                "l3_fold_calls": self.fold_call_count,
                 "l3_saved_tokens": self.l3_saved_tokens,
                 "notices_sent": self.notice_count,
                 "active_spans": len(self._spans),
@@ -1108,6 +1114,7 @@ class LiveCompactEngine(ContextEngine):
                 "l2_cuts": self.l2_cut_count,
                 "l2_saved_tokens": self.l2_saved_tokens,
                 "l3_folds": self.l3_fold_count,
+                "l3_fold_calls": self.fold_call_count,
                 "l3_saved_tokens": self.l3_saved_tokens,
                 "notices_sent": self.notice_count,
                 "compression_count": self.compression_count,
@@ -1935,6 +1942,7 @@ class LiveCompactEngine(ContextEngine):
         # Final commit.
         self._spans = candidate_spans
         self.l3_fold_count += len(parsed_items)
+        self.fold_call_count += 1
         self.l3_saved_tokens += total_saving
         self._grant = None
         self._find_labels = {}
