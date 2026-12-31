@@ -190,6 +190,20 @@ except Exception:
         "shadow_dir": '',
         "shadow_max_mb": 256,
         "restore_raw_for_official": True,
+        "output_reserve_tokens": 0,
+        "max_changes_econ": 4,
+        "max_changes_urgent": 8,
+        "billing_mode": 'metered',
+        "local_power_kw": 0.6,
+        "local_kwh_price_usd": 0.085,
+        "local_depreciation_usd_per_hour": 0.56,
+        "local_prefill_tok_s": 2000,
+        "local_decode_tok_s": 80,
+        "cache_read_speed_ratio": 10.0,
+        "cache_write_multiplier": 1.0,
+        "penro_preset": 'latest',
+        "active_work_hysteresis": 2.0,
+        "price_overrides": {},
     }
 
 router = APIRouter()

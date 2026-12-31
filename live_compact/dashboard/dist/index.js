@@ -125,6 +125,20 @@
     ["shadow_dir", "Shadow 目录"],
     ["shadow_max_mb", "Shadow 上限 MB"],
     ["restore_raw_for_official", "L4 前还原原文"],
+    ["output_reserve_tokens", "输出预留 token"],
+    ["max_changes_econ", "常规档单次折叠上限(段)"],
+    ["max_changes_urgent", "紧急档单次折叠上限(段)"],
+    ["billing_mode", "计费模式 (metered/local/flat/auto)"],
+    ["local_power_kw", "本地整机功耗 kW"],
+    ["local_kwh_price_usd", "电价 $/kWh"],
+    ["local_depreciation_usd_per_hour", "折旧 $/小时"],
+    ["local_prefill_tok_s", "本地 prefill 速度 tok/s"],
+    ["local_decode_tok_s", "本地 decode 速度 tok/s"],
+    ["cache_read_speed_ratio", "缓存读速度比"],
+    ["cache_write_multiplier", "缓存写倍率"],
+    ["penro_preset", "Penro 预设 (latest/paper-v1/experimental)"],
+    ["active_work_hysteresis", "活跃工作滞回"],
+    ["price_overrides", "价目覆盖(JSON 对象)"],
   ];
 
   function LiveCompactDashPage() {
