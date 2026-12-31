@@ -54,7 +54,6 @@ class InviteTimingTests(_BaseTestCase):
 
         check = LiveCompactEngine._is_final_text_turn
         self.assertFalse(check([]))
-        self.assertFalse(check([{"role": "user", "content": "hi"}]))
         self.assertFalse(check([{"role": "tool", "tool_call_id": "c1", "content": "x"}]))
         self.assertFalse(check([{
             "role": "assistant", "content": "",
@@ -63,6 +62,24 @@ class InviteTimingTests(_BaseTestCase):
         }]))
         self.assertTrue(check([{"role": "assistant", "content": "done"}]))
         self.assertTrue(check([{"role": "assistant", "content": "done", "tool_calls": []}]))
+        # Real Hermes flow: a fresh request ends with the new user message.
+        self.assertTrue(check([{"role": "system", "content": "s"}, {"role": "user", "content": "hi"}]))
+        self.assertTrue(check([
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "finished text"},
+            {"role": "user", "content": "next task"},
+        ]))
+        self.assertFalse(check([
+            {"role": "user", "content": "task"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+            {"role": "user", "content": "interrupt"},
+        ]))
+        self.assertFalse(check([
+            {"role": "assistant", "content": "text"},
+            {"role": "tool", "tool_call_id": "c1", "content": "x"},
+            {"role": "user", "content": "reminder"},
+        ]))
 
     def test_econ_suppressed_on_tool_tail(self) -> None:
         engine, msgs = self._session()
@@ -124,6 +141,18 @@ class InviteTimingTests(_BaseTestCase):
         self.assertEqual(engine.notice_count, 1)
         self.assertIsNotNone(engine._grant)
         self.assertEqual(engine._next_invite_call, engine._call_idx + 1)
+
+    def test_econ_emitted_on_new_user_turn_tail(self) -> None:
+        """Real host flow: next request starts with the new user message tail."""
+        engine, msgs = self._session()
+        turn_msgs = [*self._final_text_msgs(msgs), {"role": "user", "content": "next task"}]
+        proj = [dict(m) for m in turn_msgs]
+        out = engine._maybe_stage_fold_notice(turn_msgs, proj)
+        self.assertTrue(self._has_notice(out))
+        self.assertEqual(out[-1]["role"], "user")
+        self.assertEqual(len(out), len(proj))
+        self.assertEqual(engine.notice_count, 1)
+        self.assertIsNotNone(engine._grant)
 
 
 if __name__ == "__main__":

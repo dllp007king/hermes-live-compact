@@ -110,7 +110,7 @@ systemctl --user reload hermes-gateway
 | 模型 API 报 400（`tool_call` 与 `tool` 消息不配对、role 顺序错误） | 极端边界条件下工具配对被其他插件/hook 破坏 | **C11（立即软回滚）** |
 | 面板显示的 token 数与 Hermes 自带状态栏对不上，或显示很大 | 引擎的 `last_prompt_tokens` 是**最近一次模型 API 返回的真实 `usage.prompt_tokens`**（服务端口径），未发生新请求前不会变；刚 `compact` 完需等下一次请求 | **C12** |
 | 手动执行 `/compress` 后压缩已完成，但桌面「LC」胶囊的 L4 计数不递增（停在旧值，如 13） | `/compress` 可能跑在一次性临时引擎实例上，计数只留在实例内存，且 `compress()` 未同步刷新面板优先读取的 `panel-status.json` | **C17** |
-| L3 邀请一直无成交（`notices_sent` 涨、`l3_folds` 不动），一路滑到 L4 官方压缩 | 新版 L3 经济学判定未到 `due`（`billing_mode` / 价目卡 / `penro_preset`），或邀请只在纯文本最终回合发出、中间态被跳过；常规档单次上限 4、urgent 8，超限提交也会被拒 | **C19** |
+| L3 邀请一直无成交（`notices_sent` 涨、`l3_folds` 不动），一路滑到 L4 官方压缩 | 新版 L3 经济学判定未到 `due`（`billing_mode` / 价目卡 / `penro_preset`），或邀请只在不在工具链中时（新用户轮/纯文本回合）发出、中间态被跳过；常规档单次上限 4、urgent 8，超限提交也会被拒 | **C19** |
 | 模型在没有任何用户输入时“自发行动”、莫名多出一个回合，或把插件的折叠提示当成新任务去执行 | 幽灵请求：旧版本把 `<live_compact_notice>` 作为独立 `role="user"` 消息追加，模型将其当成新的人类指令 | **C18** |
 | 磁盘空间暴涨，`~/.hermes/compaction-spine` 很大 | Shadow 归档目录（默认上限 256MB 自动淘汰 `raw-*`/`cut-*`，但 `ingress` 预览卡片和 `fold-*` 保存较久） | **C13** |
 | Windows 运行 `install.ps1` 报红字“禁止运行脚本”或乱码报错 | PowerShell 执行策略限制，或用了系统自带 PowerShell 5.1 跑无 BOM 中文脚本 | **C14** |
@@ -495,9 +495,9 @@ python3 "$HERMES_HOME/plugins/live_compact/diagnose.py" --hermes-home "$HERMES_H
   1. **`billing_mode`**：默认 `metered` 按内置价目快照计费；误设 `flat` 时边际价为 0、`rent = 0`，常规档**永不触发**，只剩 urgent 档——本地/包月场景改 `local`（本地时间成本费率卡，L2/L3 照常）或 `metered`，不要用 `flat` 期望常规折叠；
   2. **价目卡**：模型未列价或标价过低时常规档难回本，用 `price_overrides` 按模型名覆盖 `[input, cache_read, output]`（USD/1M）；本地模型检查 `local_power_kw` / `local_kwh_price_usd` / `local_depreciation_usd_per_hour` / `local_prefill_tok_s` / `local_decode_tok_s` / `cache_read_speed_ratio` / `cache_write_multiplier` 是否与实测接近（默认约 `[0.085, 0.0085, 2.12]` USD/1M）；
   3. **`penro_preset`**：`latest`（默认）不做归档 miss 衰减；若反复回读已折叠归档仍不发邀请，先确认不是 `experimental` 的衰减在收紧门槛，必要时切回 `latest`；
-  4. **邀请时机**：邀请**只在纯文本最终回合**发出，工具调用中间态直接跳过（不发、不计数）；一步一邀请，被忽略后冷却按 2 倍退避（上限 32 次调用）。若会话一直停留在工具链中间态，属预期行为，等纯文本回合再看；
+  4. **邀请时机**：邀请只在**不在工具链中**时发出（新用户轮开始 / 纯文本最终回合），工具调用中间态直接跳过（不发、不计数）；一步一邀请，被忽略后冷却按 2 倍退避（上限 32 次调用）。若会话一直停留在工具链中间态，属预期行为，等新用户轮/纯文本回合再看；
   5. **批次上限**：常规档单次 `changes` 上限 4、urgent 档 8，`retry` 继承原 grant 档位；超限提交会被拒并提示上限——分批提交或等 urgent 档，不要反复用同一批超限提交。
-- **验证**：调好 `billing_mode` / 价目后，下一纯文本最终回合应能看到 `<live_compact_notice>`（合并在尾部消息内，非独立 user 行）；`status` 里 `notices_sent` 增长且 `l3_folds` 开始递增即恢复正常。仍无邀请时先按 **C07** 排查 Freeze / 阈值，再考虑调低 `min_fold_saving` 或 `usable_window_cap` 提前门槛（不动 L4 阈值）。
+- **验证**：调好 `billing_mode` / 价目后，下一新用户轮/纯文本回合应能看到 `<live_compact_notice>`（合并在尾部消息内，非独立 user 行）；`status` 里 `notices_sent` 增长且 `l3_folds` 开始递增即恢复正常。仍无邀请时先按 **C07** 排查 Freeze / 阈值，再考虑调低 `min_fold_saving` 或 `usable_window_cap` 提前门槛（不动 L4 阈值）。
 
 ## 4. 三档安全回滚 SOP（Agent 在无法快速定位时按此保命）
 

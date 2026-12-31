@@ -3386,18 +3386,40 @@ class LiveCompactEngine(ContextEngine):
 
     @staticmethod
     def _is_final_text_turn(proj: list[dict[str, Any]]) -> bool:
-        """True only when the model has finished a turn with a plain-text reply.
+        """True when the request is NOT inside a tool chain (a settled turn).
 
-        The tail must be an assistant message with no ``tool_calls``; as the
-        last message in ``proj``, no message (hence no tool result) follows
-        it, so the next request would be a fresh user turn.
+        Real Hermes calls select_context with the request tail being the newest
+        user message (fresh turn) or a tool result (mid tool chain); a text-only
+        assistant tail only appears in harnesses. So this is True when:
+          * tail is an assistant message with no ``tool_calls``, OR
+          * tail is a ``user`` message (or the first message) whose preceding
+            assistant reply has no ``tool_calls`` (nothing pending).
+        Tool tails and user tails after an assistant that still owns tool calls
+        are mid-turn -> False.
         """
         if not proj:
             return False
         last = proj[-1]
-        if not isinstance(last, dict) or last.get("role") != "assistant":
+        if not isinstance(last, dict):
             return False
-        return not last.get("tool_calls")
+        role = last.get("role")
+        if role == "assistant":
+            return not last.get("tool_calls")
+        if role != "user":
+            return False
+        if assistant_tool_ids(last):
+            return False
+        if len(proj) < 2:
+            return True
+        prev = proj[-2]
+        if not isinstance(prev, dict):
+            return True
+        prev_role = prev.get("role")
+        if prev_role == "tool":
+            return False
+        if prev_role == "assistant":
+            return not prev.get("tool_calls")
+        return True
 
     @staticmethod
     def _notice_attachable(proj: list[dict[str, Any]]) -> bool:
