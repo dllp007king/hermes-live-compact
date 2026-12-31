@@ -146,7 +146,11 @@ Zero model calls. Only complete, closed tool rounds are cuttable; the last `keep
 
 ### L3: Stage fold (`stage_fold`, Penro cache economics)
 
-The model folds on the current turn (no extra summary request). A fold is only offered when the expected cache saving covers the rewrite cost, with thresholds scaled to the usable window (`usable = threshold_tokens`): routine invitations cap at `min(0.20*usable, clamp(12000, 32000, 0.04*usable))` and only touch completed phases (groups before the latest real user turn); when the remaining headroom drops to the upstream `brakingMargin` (`clamp(max(2*gP90, gMax)+400, 12000, min(0.35*usable, 24000))`) the invitation switches to urgent mode, bypasses the economics (net saving >= 256) and may repeat once per step. Folding archives the original first, then replaces the range with the model's summary plus a `[fold-span:<id>]` pointer. `text: null` deletes reversibly (`<live_compact_deleted/>`). Folds never touch the L4 `compression_count` counter.
+The model folds on the current turn (no extra summary request). A fold is only offered when the expected cache saving covers the rewrite cost, with thresholds scaled to the usable window (`usable = min(context_length - output_reserve_tokens, threshold line, usable_window_cap)`, clamped at 0; `output_reserve_tokens` defaults to 0 and the L4 threshold line is untouched): routine invitations cap at `min(0.20*usable, clamp(12000, 32000, 0.04*usable))` and only touch completed phases (groups before the latest real user turn); when the remaining headroom drops to the upstream `brakingMargin` (`clamp(max(2*gP90, gMax)+400, 12000, min(0.35*usable, 24000))`) the invitation switches to urgent mode, bypasses the economics (net saving >= 256) and may repeat once per step. Folding archives the original first, then replaces the range with the model's summary plus a `[fold-span:<id>]` pointer. `text: null` deletes reversibly (`<live_compact_deleted/>`). Folds never touch the L4 `compression_count` counter.
+
+Batch size is per tier: routine (econ) folds accept up to `max_changes_econ` (default 4) `changes` per submission, urgent folds up to `max_changes_urgent` (default 8); a `retry` inherits the original grant's tier. Invitations are only issued on **pure-text final turns** (no tool calls pending), one per step.
+
+Economics are rate-based (`economics: "penro"`, `c_fix` / `kRt` / `rent` / payback from a normalized `[1, c, o]` rate card). `billing_mode` selects the card: `metered` (default, built-in USD/1M price snapshot, overridable via `price_overrides`), `local` (explicit; local models priced by time cost — `C_h = local_power_kw * local_kwh_price_usd + local_depreciation_usd_per_hour`, `c = C_h / 3600`, `r_in = c*1e6 / local_prefill_tok_s`, `r_cr = c*1e6 / (cache_read_speed_ratio * local_prefill_tok_s)`, `r_out = c*1e6 / local_decode_tok_s`, defaults ≈ `[0.085, 0.0085, 2.12]` USD/1M; L2/L3 still work normally), or `flat` (subscription: marginal price 0, so `rent = 0` — routine economics never fires, urgent only). `penro_preset` picks the estimator preset: `latest` (default, no archive-miss decay), `paper-v1`, or `experimental` (archive-miss decay).
 
 ### L4: Physical-window fallback (Official Fallback)
 
@@ -186,7 +190,7 @@ Result: message count unchanged, user–tool pairing unchanged, identical wire b
 
 ## Configuration Reference
 
-All 57 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under `context.live_compact:`. Highlights:
+All 72 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under `context.live_compact:`. Highlights:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -200,7 +204,15 @@ All 57 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under 
 | `l2_start_ratio` | `0.30` | Auto L2 start as a fraction of the usable window (upstream `hybridL2Start`) |
 | `l2_start_ratio_cap` | `0.55` | Relative cap used inside `hybridL2Start` |
 | `big_gate` | `0` | Absolute L2 stop line; `0` = follow the usable window (L4 threshold) |
+| `output_reserve_tokens` | `0` | Output reserve: `usable = min(context_length - output_reserve_tokens, threshold line, usable_window_cap)` (clamped ≥ 0); default 0 = unchanged, L4 threshold untouched |
 | `usable_window_cap` | `0` | Upstream `penroUsableWindow`: caps the usable window to `min(threshold line, cap)` when `> 0`, shifting L2 start/`big_gate`/pressure line/urgent margin/economic gates earlier while leaving the L4 threshold untouched |
+| `max_changes_econ` / `max_changes_urgent` | `4` / `8` | Per-submission `changes` cap for routine / urgent folds; `retry` inherits the original grant's tier |
+| `billing_mode` | `"metered"` | `metered` (default, priced snapshot) / `local` (explicit, time-cost rate card) / `flat` (rent = 0, urgent only) |
+| `economics` / `penro_preset` | `"penro"` / `"latest"` | Rate-based economics vs. legacy heuristic; estimator preset (`latest` / `paper-v1` / `experimental`) |
+| `local_power_kw` / `local_kwh_price_usd` / `local_depreciation_usd_per_hour` | `0.6` / `0.085` / `0.56` | Local time-cost card inputs (kW, USD/kWh, USD/h depreciation) |
+| `local_prefill_tok_s` / `local_decode_tok_s` | `2000` / `80` | Local prefill / decode speeds (token/s) driving `r_in` / `r_out` |
+| `cache_read_speed_ratio` / `cache_write_multiplier` | `10.0` / `1.0` | Cache-read speed vs. prefill; cache-write price multiplier |
+| `active_work_hysteresis` / `price_overrides` | `2.0` / `{}` | Done/active boundary hysteresis; per-model `[input, cache_read, output]` USD/1M overrides |
 | `keep_rounds` | `3` | Complete rounds always kept verbatim at the tail |
 | `stage_fold` | `true` | L3 on/off |
 | `min_fold_saving` | `12000` | Explicit override of the routine fold saving threshold (0 = ratio-based) |
@@ -247,6 +259,7 @@ Start with `python3 diagnose.py --json` (add `--fix` to auto-repair). Full manua
 | `/compress` succeeds but L4 stays put | Panel reads stale `panel-status.json` / temp-instance write-back (fixed) | Upgrade; counts persist from disk latest |
 | Model "acts on its own" without user input | Ghost request (old notice delivery) | Upgrade; notice is merged into the tail message |
 | Panel shows wrong session / zero counts | Recent-session selection hijacked by temp dirs (fixed) | Upgrade; explicit `session_id` always wins |
+| L3 invitations never land / L4 keeps triggering | Rate-based economics never due, or invitations only fire on pure-text final turns | See `TROUBLESHOOTING.md` C19: check `billing_mode`, `penro_preset`, `price_overrides` and invitation timing |
 
 ---
 
