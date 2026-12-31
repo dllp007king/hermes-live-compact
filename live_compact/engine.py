@@ -2644,6 +2644,21 @@ class LiveCompactEngine(ContextEngine):
         return sha256_hex("")[:16]
 
     @staticmethod
+    def _is_final_text_turn(proj: list[dict[str, Any]]) -> bool:
+        """True only when the model has finished a turn with a plain-text reply.
+
+        The tail must be an assistant message with no ``tool_calls``; as the
+        last message in ``proj``, no message (hence no tool result) follows
+        it, so the next request would be a fresh user turn.
+        """
+        if not proj:
+            return False
+        last = proj[-1]
+        if not isinstance(last, dict) or last.get("role") != "assistant":
+            return False
+        return not last.get("tool_calls")
+
+    @staticmethod
     def _notice_attachable(proj: list[dict[str, Any]]) -> bool:
         """True when a notice can really be attached (mirrors _attach_notice_to_tail's skips)."""
         if not proj:
@@ -2659,14 +2674,21 @@ class LiveCompactEngine(ContextEngine):
         return True
 
     @staticmethod
-    def _attach_notice_to_tail(proj: list[dict[str, Any]], notice_text: str) -> list[dict[str, Any]]:
+    def _attach_notice_to_tail(
+        proj: list[dict[str, Any]],
+        notice_text: str,
+        *,
+        allow_final_text_assistant: bool = False,
+    ) -> list[dict[str, Any]]:
         """Attach an ephemeral <live_compact_notice> to the tail of the last tool or genuine user message.
 
         Never appends a standalone role="user" message: a trailing user row makes models treat a
         plugin hint as a brand-new human instruction ("ghost directive"). Keeping it inside the
         existing tail message preserves message count, user-tool pairing, and identical wire
         behaviour across OpenAI and Anthropic message schemas.
-        If the tail is an assistant message (or unrecognized), skip this notice for this call.
+        If the tail is an assistant message (or unrecognized), skip this notice for this call,
+        unless ``allow_final_text_assistant`` is set for a final text-only assistant turn
+        (the econ invitation case, which is gated by ``_is_final_text_turn``).
         """
         if not proj or not isinstance(notice_text, str) or not notice_text:
             return proj
@@ -2674,7 +2696,10 @@ class LiveCompactEngine(ContextEngine):
         if not isinstance(last, dict):
             return proj
         role = last.get("role")
-        if role not in ("tool", "user"):
+        if role == "assistant":
+            if not (allow_final_text_assistant and LiveCompactEngine._is_final_text_turn(proj)):
+                return proj
+        elif role not in ("tool", "user"):
             return proj
         # Do not attach to a message that is itself a synthetic summary/fold card (its own role user).
         if role == "user" and assistant_tool_ids(last):
@@ -2696,7 +2721,9 @@ class LiveCompactEngine(ContextEngine):
             return proj
         # Only count a notice we can actually attach (tail must be tool/user, not a synthetic card):
         # upstream delivers one invitation per step; a dropped attach must not consume the cooldown.
-        if not self._notice_attachable(proj):
+        # A final text-only assistant tail is the one exception, handled only by the econ gate
+        # below (urgent/retry still require a tool/user tail).
+        if not self._notice_attachable(proj) and not self._is_final_text_turn(proj):
             return proj
         user_sig = self._user_signature(l1_msgs)
         cooldown_base = max(1, _safe_int(self.config.get("fold_cooldown_calls"), 8))
@@ -2717,6 +2744,8 @@ class LiveCompactEngine(ContextEngine):
                     exp = min(10, max(0, self._ignore_streak - 1))
                     self._next_invite_call = self._call_idx + min(32, cooldown_base * (2 ** exp))
             elif was_urgent and self._call_idx > issued_call and _safe_int(self._grant.get("emits"), 1) < 2:
+                if not self._notice_attachable(proj):
+                    return proj
                 # Upstream keeps exactly one repeat of an urgent invitation while the grant is alive.
                 self._grant["emits"] = 2
                 self._grant["last_emit_call"] = self._call_idx
@@ -2746,6 +2775,10 @@ class LiveCompactEngine(ContextEngine):
             if rg.get("user_sig") != user_sig or _safe_int(rg.get("issued_call"), -10 ** 9) < self._call_idx - 1:
                 self._retry_grant = None
         if self._call_idx < self._next_invite_call and not urgent and self._retry_grant is None:
+            return proj
+        # Urgent/retry keep their existing tool/user-tail delivery; only econ may
+        # attach to a final text-only assistant tail.
+        if not self._notice_attachable(proj) and (urgent or self._retry_grant is not None):
             return proj
 
         groups = self._collect_groups(proj, protect_tail=True)
@@ -2787,6 +2820,10 @@ class LiveCompactEngine(ContextEngine):
             base_groups = list(groups)
         else:
             mode = "econ"
+            # Routine invitations only on a pure-text final-reply turn; mid-turn
+            # (e.g. tool-result tail) suppression consumes no grant or cooldown.
+            if not self._is_final_text_turn(proj):
+                return proj
             if not econ_ready:
                 return proj
             # Routine economics only touch completed phases (older than the latest user turn).
@@ -2914,4 +2951,6 @@ class LiveCompactEngine(ContextEngine):
         else:
             self._next_invite_call = self._call_idx + cooldown_base
             self._suspect_l3_call = self._call_idx + max(1, _safe_int(self.config.get("fold_cooldown_calls"), 8))
-        return self._attach_notice_to_tail(proj, notice_text)
+        return self._attach_notice_to_tail(
+            proj, notice_text, allow_final_text_assistant=(mode == "econ")
+        )
