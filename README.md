@@ -33,10 +33,29 @@
 
 ---
 
+## 更新记录
+
+### v1.1.0 (2026-12-31) — 对齐 DSH-live-compact v1.4.1 / Penro Loop v1.2.1
+
+- **L3 经济学（Penro 估计器）**：新增 `rates.py` 价目/费率模块（USD/1M 价目快照 + 本地时间成本卡）；τ/q、步长统计、摘要/折叠比率 EWMA；预设 `latest` / `paper-v1` / `experimental`；λ/h、定价悬崖；rent 累积 + 回本次数；k\* 前缀最优；done/active/fold 三池 + piggyback；`archiveMisses` 刹车；估计器状态持久化到 `state.json`。
+- **计费模式**：`billing_mode` 支持 `metered`（默认）、`local`（显式；本地按时间成本卡，L2/L3 照常工作）、`flat`（rent=0，只保留 urgent）、`auto`。
+- **L3 规则**：常规批最多 4 段、urgent 最多 8 段、retry 继承原档；常规邀请只在纯文本最终回合发出（urgent/retry 例外）。
+- **窗口**：`usableWindow = min(ctx − output_reserve_tokens, 阈值线, usable_window_cap)`。
+- **Shadow**：独占写改 `O_EXCL`/`os.link` 真 no-clobber，写失败 fail-closed。
+- **计数器**：`l3_fold_calls`（调用数）与 `l3_folds`（区间数）分开。
+- **面板**：胶囊同步全部新键、`foldCalls` 显示、`billing_mode` 进简介视图（`plugin.yaml` 升至 0.3.0）。
+- **测试**：6 文件套件 87 passed；新增 9 个测试文件 104 项（总计 191 passed / 6 skipped / 0 failed）。
+- **未做（下一版）**：压力分档折叠（建议/要求/必须）与可回溯归档容量会计。
+
+更早版本见 `git tag`（v1.0.0–v1.0.5）。
+
+---
+
 ## 目录
 
 - [致敬与来源](#致敬与来源)
 - [一点立场：关于训练数据（作者声明）](#一点立场关于训练数据作者声明)
+- [更新记录](#更新记录)
 - [目录与命名约定（重要）](#目录与命名约定重要)
 - [安装](#安装)（**AI Agent 直接照抄：[一键顺利安装 SOP（实战验证版）](#交给-ai-agent-安装一键顺利安装-sop实战验证版)**）
 - [启用配置](#启用配置)

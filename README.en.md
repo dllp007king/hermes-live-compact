@@ -33,10 +33,29 @@ To clarify: this project is released under the **MIT License**. Anyone (includin
 
 ---
 
+## Changelog
+
+### v1.1.0 (2026-12-31) — aligned with DSH-live-compact v1.4.1 / Penro Loop v1.2.1
+
+- **L3 economics (Penro estimator)**: new `rates.py` (USD/1M price snapshot + local time-cost rate card); τ/q, step stats, summary/fold ratio EWMA; presets `latest` / `paper-v1` / `experimental`; λ/h, pricing cliff; rent accumulation + payback; k\* prefix optimum; done/active/fold pools + piggyback; `archiveMisses` brake; estimator state persisted in `state.json`.
+- **Billing modes**: `billing_mode` = `metered` (default), `local` (explicit; local time-cost card; L2/L3 keep working), `flat` (rent=0, urgent-only), `auto`.
+- **L3 rules**: routine batch ≤4 changes, urgent ≤8, retry inherits the tier; routine invitations only on pure-text final turns (urgent/retry excepted).
+- **Window**: `usableWindow = min(ctx − output_reserve_tokens, threshold line, usable_window_cap)`.
+- **Shadow**: exclusive writes now use `O_EXCL`/`os.link` (true no-clobber), fail-closed.
+- **Counters**: `l3_fold_calls` (calls) vs `l3_folds` (ranges).
+- **Panel**: capsule covers all new keys, shows `foldCalls`, `billing_mode` in the simple view (`plugin.yaml` 0.3.0).
+- **Tests**: 6-file suite 87 passed; 9 new test files 104 tests (total 191 passed / 6 skipped / 0 failed).
+- **Deferred (next release)**: pressure-tiered folding (suggest / request / must) and archive-capacity accounting.
+
+Earlier releases: see `git tag` (v1.0.0–v1.0.5).
+
+---
+
 ## Contents
 
 - [Credits and Origins](#credits-and-origins)
 - [A Note on Training Data (Author Statement)](#a-note-on-training-data-author-statement)
+- [Changelog](#changelog)
 - [Directory and Naming Conventions (Important)](#directory-and-naming-conventions-important)
 - [Installation](#installation)
 - [Enabling Configuration](#enabling-configuration)
