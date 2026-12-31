@@ -3,8 +3,10 @@
 Design goals (deliberately simple and portable):
 - Pure Python standard library only (Python 3.10+).
 - Never overwrites an existing archive of the same key with different content.
-- Every write goes through a temporary file + ``os.replace`` in the same directory,
-  so a crash mid-write can never produce a truncated archive that gets served as original.
+- Exclusive writes publish via a temp file + ``os.link`` (no-clobber), so a
+  second writer can never overwrite or truncate an existing archive;
+  non-exclusive writes use temp + ``os.replace``. A crash mid-write can never
+  produce a truncated archive that gets served as original.
 - Bounded disk usage via best-effort oldest-first eviction of unprotected files.
 """
 
@@ -67,30 +69,113 @@ class ArchiveStore:
         except OSError:
             pass
 
+    @staticmethod
+    def _to_bytes(data: str | bytes) -> bytes:
+        return data.encode("utf-8", errors="replace") if isinstance(data, str) else data
+
+    def _write_temp_file(self, path: Path, data: str | bytes) -> Path:
+        """Write ``data`` to a fresh temp file in ``path``'s directory and fsync it."""
+        tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            mode = "wb" if isinstance(data, bytes) else "w"
+            kwargs: dict[str, Any] = {} if "b" in mode else {"encoding": "utf-8"}
+            with open(tmp, mode, **kwargs) as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            try:
+                if os.name == "posix":
+                    os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except OSError:
+                pass
+            raise
+        return tmp
+
+    @staticmethod
+    def _fsync_dir(path: Path) -> None:
+        """Best-effort fsync of the parent directory so the publish survives a crash."""
+        try:
+            if os.name == "posix":
+                fd = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _existing_matches(path: Path, data: str | bytes) -> bool:
+        try:
+            return path.read_bytes() == ArchiveStore._to_bytes(data)
+        except OSError:
+            return False
+
     def _write_atomic(self, path: Path, data: str | bytes, *, exclusive: bool = True) -> bool:
         """Atomically publish ``data`` to ``path``.
 
-        With ``exclusive=True`` an existing destination is left untouched (returns False
-        after verifying nothing was overwritten). Returns True if this call wrote it.
+        With ``exclusive=True`` the destination is published with a no-clobber
+        primitive (``os.link`` of a fully-written, fsynced temp file, or an
+        ``O_CREAT|O_EXCL`` direct write off-POSIX): an existing file is never
+        overwritten, and a collision returns False after cleaning up the temp
+        file. With ``exclusive=False`` the temp file is ``os.replace``d over any
+        previous content. Returns True if this call published the file. Any
+        other failure raises (fail-closed; callers must not report success).
         """
         with self._lock:
             self._ensure_dir(path.parent)
-            if exclusive and path.exists():
-                return False
-            tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
-            try:
-                mode = "wb" if isinstance(data, bytes) else "w"
-                kwargs: dict[str, Any] = {} if "b" in mode else {"encoding": "utf-8"}
-                with open(tmp, mode, **kwargs) as f:
-                    f.write(data)
-                    f.flush()
-                    os.fsync(f.fileno())
+            if exclusive and os.name == "posix":
+                tmp = self._write_temp_file(path, data)
                 try:
-                    if os.name == "posix":
-                        os.chmod(tmp, 0o600)
-                except OSError:
-                    pass
+                    try:
+                        os.link(tmp, path)
+                    except FileExistsError:
+                        return False
+                    self._fsync_dir(path)
+                    return True
+                finally:
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except OSError:
+                        pass
+            if exclusive:
+                # Non-POSIX fallback: create the destination itself with O_EXCL
+                # so a race can never overwrite an existing file.
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                except FileExistsError:
+                    return False
+                try:
+                    view = memoryview(self._to_bytes(data))
+                    while view:
+                        view = view[os.write(fd, view):]
+                    os.fsync(fd)
+                    os.close(fd)
+                    fd = -1
+                    self._fsync_dir(path)
+                    return True
+                except Exception:
+                    if fd >= 0:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    try:
+                        path.unlink()
+                    except OSError:
+                        pass
+                    raise
+            tmp = self._write_temp_file(path, data)
+            try:
                 os.replace(tmp, path)
+                self._fsync_dir(path)
                 return True
             except Exception:
                 try:
@@ -109,14 +194,22 @@ class ArchiveStore:
         meta_path = self.session_dir / f"raw-{digest}.json"
         payload = text.encode("utf-8", errors="replace")
         digest_hex = hashlib.sha256(payload).hexdigest()
-        self._write_atomic(raw_path, payload)
+        if not self._write_atomic(raw_path, payload):
+            # Collision: only an identical re-save is idempotent; different
+            # content for the same tool_call_id is a hard error (fail-closed).
+            if not self._existing_matches(raw_path, payload):
+                raise RuntimeError(
+                    f"raw archive collision for tool_call_id={tool_call_id!r}: "
+                    "existing file has different content"
+                )
         meta = {
             "toolCallId": tool_call_id,
             "toolName": tool_name,
             "bytes": len(payload),
             "sha256": digest_hex,
         }
-        self._write_atomic(meta_path, json.dumps(meta, ensure_ascii=False))
+        if not self._write_atomic(meta_path, json.dumps(meta, ensure_ascii=False), exclusive=False):
+            raise RuntimeError(f"failed to publish raw metadata for tool_call_id={tool_call_id!r}")
         return {"file": str(raw_path), "sha256": digest_hex, "bytes": len(payload)}
 
     def read_tool_raw(self, tool_call_id: str, expected_sha256: str | None = None) -> str | None:
@@ -154,7 +247,15 @@ class ArchiveStore:
         base = self.session_dir / f"{prefix}-{aid}"
         txt_path = base.with_suffix(".txt")
         meta_path = base.with_suffix(".json")
-        self._write_atomic(txt_path, payload)
+        if not self._write_atomic(txt_path, payload):
+            # Collision: an identical re-save is idempotent (and repairs the
+            # metadata below); different content under the same id is a hard
+            # error — never return an id whose archive does not hold this text.
+            if not self._existing_matches(txt_path, payload):
+                raise RuntimeError(
+                    f"archive id collision for {prefix}:{aid}: "
+                    "existing file has different content"
+                )
         meta = {
             "id": aid,
             "prefix": prefix,
@@ -164,7 +265,8 @@ class ArchiveStore:
             "createdAt": time.time(),
             **(extra or {}),
         }
-        self._write_atomic(meta_path, json.dumps(meta, ensure_ascii=False), exclusive=False)
+        if not self._write_atomic(meta_path, json.dumps(meta, ensure_ascii=False), exclusive=False):
+            raise RuntimeError(f"failed to publish metadata for {prefix}:{aid}")
         self._enforce_capacity()
         return aid
 
