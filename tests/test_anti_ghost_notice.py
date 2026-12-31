@@ -44,6 +44,9 @@ class AntiGhostNoticeTests(unittest.TestCase):
         for i in range(14):
             msgs.extend(make_round(i + 1, 6000))
         msgs.append({"role": "user", "content": "别管清理了，请帮我写个快速排序函数。"})
+        # Option A: routine (econ) invitations only fire on a pure-text final-reply
+        # tail, so the model's finished turn must be the last message.
+        msgs.append({"role": "assistant", "content": "Done."})
 
         found = False
         for _ in range(20):
@@ -55,12 +58,12 @@ class AntiGhostNoticeTests(unittest.TestCase):
                 found = True
                 # Never adds an extra standalone message row
                 self.assertEqual(len(proj), len(msgs))
-                self.assertEqual(proj[-1]["role"], "user")
-                self.assertTrue(proj[-1]["content"].startswith("别管清理了，请帮我写个快速排序函数。"))
+                self.assertEqual(proj[-1]["role"], "assistant")
+                self.assertTrue(proj[-1]["content"].startswith("Done."))
                 self.assertIn("<live_compact_notice>", proj[-1]["content"])
                 self.assertIn("not a user message", proj[-1]["content"])
-                # User's original message dict must NOT be mutated in place
-                self.assertEqual(msgs[-1]["content"], "别管清理了，请帮我写个快速排序函数。")
+                # The assistant tail dict must NOT be mutated in place either
+                self.assertEqual(msgs[-1]["content"], "Done.")
                 break
         self.assertTrue(found, "expected notice to be emitted for worthwhile obsolete spans")
 

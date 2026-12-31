@@ -7,7 +7,7 @@
 #   如果你的 config.yaml 已经有 `context:` 块，请合并键，不要重复写两个顶层 `context:`。
 #   修改 config.yaml 后必须重启 Hermes（CLI 重开 / gateway 重启）才会生效。
 #
-# 注意：下面的细粒度默认值与 engine.py 中 DEFAULTS 字典（共 72 个键）100% 对齐。
+# 注意：下面的细粒度默认值与 engine.py 中 DEFAULTS 字典（共 71 个键）100% 对齐。
 # 代码只合并 `k in DEFAULTS` 的配置键；未在 DEFAULTS 中的键（例如 `shadow_root` 别名）
 # 写在 YAML 里会被静默忽略。
 # ==============================================================================
@@ -54,7 +54,7 @@ context:
   #   2. 若 `context.live_compact` 不是字典，回退尝试顶层 `live_compact:` 字典块；
   #   3. 仅合并 `k in DEFAULTS` 且不在构造函数显式 config 字典中的键（值原样使用，不做类型强转）。
   #
-  # 下面给出全部 72 个默认配置键（全部注释掉，保持引擎内置默认）。
+  # 下面给出全部 71 个默认配置键（全部注释掉，保持引擎内置默认）。
   # 需要修改哪一项，就把对应行开头的 `# ` 去掉，并放在 context: -> live_compact: 下。
   # ------------------------------------------------------------------------------
 
@@ -118,8 +118,6 @@ context:
   #     L2/L3 仍照常工作（不是停折叠）。
   #   flat（包月 / coding plan）：边际 token 价为 0 → rent=0，常规经济档永不触发，
   #     只剩 urgent 档（绕过经济门槛）可用。
-  # economics 决定判定口径：penro（默认，rate 版 c_fix / rent 累积 / 回本判定）或
-  #   simple（旧的 suffix 惩罚 + est_card 启发式，兼容旧行为）。
   # 本地时间成本费率卡（billing_mode=local 时）：综合小时成本
   #   C_h = local_power_kw * local_kwh_price_usd + local_depreciation_usd_per_hour  （USD/h，含电费 + 折旧）
   #   c = C_h / 3600
@@ -128,7 +126,6 @@ context:
   #   r_out = c * 1e6 / local_decode_tok_s
   #   缓存写价按 cache_write_multiplier 乘在 r_cr 上。默认即得约 [0.085, 0.0085, 2.12] USD/1M，
   #   归一化 [1, 0.10, 25]。改动任一输入都会整体重算三价。
-  # economics: "penro"             # str，"penro"（rate 版经济学，默认）或 "simple"（旧启发式）
   # billing_mode: "metered"        # str，"metered"（默认，按标价）/ "local"（显式，本地时间成本）/ "flat"（包月，rent=0 只剩 urgent）
   # local_power_kw: 0.6            # float，本地整机功耗（kW），折算电费用的输入
   # local_kwh_price_usd: 0.085     # float，电价（USD/kWh）

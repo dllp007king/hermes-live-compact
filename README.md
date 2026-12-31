@@ -350,7 +350,7 @@ enabled_toolsets:
 3. **构造函数显式 `config` 字典**（`LiveCompactEngine(config={...})`，`_build_initial_config` 中最后合并进 `self.config`）：覆盖 `DEFAULTS` 和 `LC_*` 环境变量；Hermes 以目录插件方式无参构造时通常为空 `{}`。
 4. **Hermes 配置文件**（在 `on_session_start` 时由 `_load_hermes_file_config` 调用 `hermes_cli.config.load_config()` 读取，晚于 `__init__`）：
    - 读取位置按顺序二选一：优先 `config.yaml` 中的 **`context.live_compact:`** 块（`context:` 下的子键 `live_compact`，下划线，与 `context.engine` 平级）；若该块不是字典，则回退尝试**顶层 `live_compact:`** 块。两处都写时只用 `context.live_compact`。
-   - **过滤规则**：接受 `DEFAULTS` 中的 72 个键（见下文「配置项总表」）以及别名 `shadow_root`，且该键未被构造函数显式 `config` 字典或 `LC_*` 环境变量固定。其他未知键在 YAML 文件里会被**静默忽略**。字符串形式的布尔值（如 `"false"`）会自动解析为布尔值，加不加引号均可。
+   - **过滤规则**：接受 `DEFAULTS` 中的 71 个键（见下文「配置项总表」）以及别名 `shadow_root`，且该键未被构造函数显式 `config` 字典或 `LC_*` 环境变量固定。其他未知键在 YAML 文件里会被**静默忽略**。字符串形式的布尔值（如 `"false"`）会自动解析为布尔值，加不加引号均可。
    - **与 `LC_*` 的覆盖关系（重要）**：整体优先级从高到低为：**构造函数显式 `config` 字典 > `LC_*` 环境变量（仅限已显式设置的那些键） > `config.yaml`（`context.live_compact` / 顶层 `live_compact`）> `DEFAULTS`**。`LC_*` 环境变量会优先于文件配置，不会被文件配置覆盖。
    - 若 `threshold_percent` / `threshold_tokens` 出现在文件配置中且未被显式 `config` 固定，还会同步刷新实例属性 `self.threshold_percent` / `self.threshold_tokens`。
 
@@ -538,7 +538,7 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
    - `metered`（默认）：有标价模型取内置价目快照（USD/1M），`price_overrides` 可按模型名覆盖 `[input, cache_read, output]`；
    - `local`（显式开启）：本地模型按**时间成本**折算成同单位三价，L2/L3 仍照常工作；综合小时成本 `C_h = local_power_kw × local_kwh_price_usd + local_depreciation_usd_per_hour`（电费 + 折旧，默认 `0.6 × 0.085 + 0.56 ≈ 0.611` USD/h），`c = C_h / 3600`，`r_in = c×1e6 / local_prefill_tok_s`、`r_cr = c×1e6 / (cache_read_speed_ratio × local_prefill_tok_s)`、`r_out = c×1e6 / local_decode_tok_s`（缓存写价再乘 `cache_write_multiplier`）；默认约 `[0.085, 0.0085, 2.12]` USD/1M，归一化 `[1, 0.10, 25]`；
    - `flat`（包月 / coding plan）：边际 token 价为 0 → `rent = 0`，常规经济档永不触发，只剩 urgent 档（绕过经济门槛）。
-   `economics` 选判定口径：`penro`（默认，rate 版）或 `simple`（旧启发式）；`penro_preset` 选估计器预设：`latest`（默认，归档 miss 不衰减估计）、`paper-v1`（论文口径）、`experimental`（归档 miss 触发估计衰减）。
+   `penro_preset` 选估计器预设：`latest`（默认，归档 miss 不衰减估计）、`paper-v1`（论文口径）、`experimental`（归档 miss 触发估计衰减）。
 9. **单次提交批次上限（按档）**：常规档 `max_changes_econ` 默认 **4**，urgent 档 `max_changes_urgent` 默认 **8**；`retry` 继承原 grant 的档位上限。工具 schema 的 `changes` 仍是 1–8，但实际上限以邀请里写明的档位为准，超限提交会被拒并提示上限。
 10. **邀请时机**：L3 邀请只在**纯文本最终回合**发出（本轮已无待执行的工具调用、尾部是可附着的文本回合）；工具调用中间态不发邀请，避免打断正在进行的工具链。一步一邀请、冷却与退避见下。
 
@@ -591,7 +591,7 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 
 ## 配置项总表
 
-以下 **72 个键**与 `engine.py` 中 `DEFAULTS` 字典的键**一一对应**，不多不少。它们均可放在 `config.yaml` 的 `context.live_compact:` 下（代码只把 `k in DEFAULTS` 的键合并进 `self.config`；未列出的键名如 `shadow_root` 在 YAML 中会被忽略）。其中只有 `enabled`、`shadow_dir`、`keep_rounds`、`l2_min_tokens`、`keep_round_tokens`、`engine_mode` 这 6 个键有对应的 `LC_*` 环境变量（另加 `LC_SHADOW_ROOT` 别名和会同时改两个 L2 阈值的 `LC_MIN_TOKENS`，详见上文「细粒度参数配置」）。完整可注释模板见 `config.example.yaml`。
+以下 **71 个键**与 `engine.py` 中 `DEFAULTS` 字典的键**一一对应**，不多不少。它们均可放在 `config.yaml` 的 `context.live_compact:` 下（代码只把 `k in DEFAULTS` 的键合并进 `self.config`；未列出的键名如 `shadow_root` 在 YAML 中会被忽略）。其中只有 `enabled`、`shadow_dir`、`keep_rounds`、`l2_min_tokens`、`keep_round_tokens`、`engine_mode` 这 6 个键有对应的 `LC_*` 环境变量（另加 `LC_SHADOW_ROOT` 别名和会同时改两个 L2 阈值的 `LC_MIN_TOKENS`，详见上文「细粒度参数配置」）。完整可注释模板见 `config.example.yaml`。
 
 > **类型注意**：YAML 中的布尔值请直接写 `true` / `false`，**不要加引号**写成 `"false"`——除 `LC_ENABLED` 外，代码对配置布尔值直接用 `bool(value)` 判断（`local_cut` / `ingress_offload` / `stage_fold` 等开关若传入非空字符串 `"false"` 会被当成真值）。
 
@@ -670,7 +670,6 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 
 | 键名 | 类型 | 默认值 | 对应环境变量 | 作用说明 |
 | --- | --- | --- | --- | --- |
-| `economics` | str | `"penro"` | 无 | L3 判定口径：`penro`（rate 版 `c_fix` / `rent` / 回本）或 `simple`（旧启发式） |
 | `billing_mode` | str | `"metered"` | 无 | 计费口径：`metered`（默认，按标价取价目卡）/ `local`（显式，本地时间成本费率卡，L2/L3 照常）/ `flat`（包月，`rent=0`，常规档永不触发，只剩 urgent） |
 | `local_power_kw` | float | `0.6` | 无 | 本地整机功耗（kW），折算电费 |
 | `local_kwh_price_usd` | float | `0.085` | 无 | 电价（USD/kWh） |

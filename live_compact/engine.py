@@ -323,11 +323,12 @@ def _penro_normalize_model_id(model: Any) -> str:
     return _PENRO_SNAPSHOT_SUFFIX.sub("", bare)
 
 
-def _penro_rate_card(model: Any, *, engine_mode: str = "", provider: str = "") -> tuple[tuple[float, float, float], int | None, str]:
+def _penro_rate_card(model: Any, *, engine_mode: str = "", provider: str = "",
+                     config: dict[str, Any] | None = None) -> tuple[tuple[float, float, float], int | None, str]:
     """Return (rates USD/1M, pricingCliffTokens|None, regime) for a model.
 
-    Uses live_compact/rates.py when merged; otherwise the inline catalog.
-    Regime is one of local / known_cloud / unlisted_cloud.
+    Uses live_compact/rates.py when available; otherwise the inline catalog.
+    Regime is one of local / flat / known_cloud / unlisted_cloud.
     """
     try:
         from . import rates as _rates_mod  # type: ignore
@@ -338,25 +339,24 @@ def _penro_rate_card(model: Any, *, engine_mode: str = "", provider: str = "") -
             _rates_mod = None
     if _rates_mod is not None:
         try:
+            resolver = getattr(_rates_mod, "resolve_rate_card", None)
+            cfg = config if isinstance(config, dict) else {}
             if str(engine_mode or "").lower() == "local" or str(provider or "").strip().lower() in _PENRO_LOCAL_PROVIDERS:
-                local = getattr(_rates_mod, "LOCAL_TIME_COST_RATES", None) or _PENRO_LOCAL_COMPUTE_RATES
+                if callable(resolver):
+                    rates, _reg = resolver(model, "local", cfg, None)
+                    return tuple(float(x) for x in rates), None, "local"  # type: ignore[arg-type]
+                local = getattr(_rates_mod, "LOCAL_COMPUTE_RATES", None) or _PENRO_LOCAL_COMPUTE_RATES
                 return tuple(float(x) for x in local), None, "local"  # type: ignore[arg-type]
-            key = _penro_normalize_model_id(model)
-            resolver = getattr(_rates_mod, "resolve_price_rates", None) or getattr(_rates_mod, "resolvePriceRates", None)
             if callable(resolver):
-                rates = resolver(model, None, None)
-                if rates:
-                    cliff_fn = getattr(_rates_mod, "resolve_pricing_cliff", None) or getattr(_rates_mod, "resolvePricingCliff", None)
-                    cliff = cliff_fn(model) if callable(cliff_fn) else None
-                    return tuple(float(x) for x in rates), (int(cliff) if cliff else None), "known_cloud"
-            catalog = getattr(_rates_mod, "MODEL_CATALOG", None) or getattr(_rates_mod, "model_catalog", None)
-            if isinstance(catalog, dict) and key in catalog:
-                entry = catalog[key]
-                if isinstance(entry, dict):
-                    return tuple(float(x) for x in entry["rates"]), (int(entry["pricingCliffTokens"]) if entry.get("pricingCliffTokens") else None), "known_cloud"
-                return tuple(float(x) for x in entry), None, "known_cloud"
-            unlisted = getattr(_rates_mod, "UNLISTED_CLOUD_RATES", None) or _PENRO_UNLISTED_CLOUD_RATES
-            return tuple(float(x) for x in unlisted), None, "unlisted_cloud"  # type: ignore[arg-type]
+                rates, regime = resolver(model, None, cfg, None)
+                cliff_fn = getattr(_rates_mod, "pricing_cliff_tokens", None)
+                cliff = cliff_fn(model) if callable(cliff_fn) else None
+                unlisted = getattr(_rates_mod, "UNLISTED_CLOUD_RATES", None) or _PENRO_UNLISTED_CLOUD_RATES
+                if regime == "metered" and list(rates) == list(unlisted):
+                    regime = "unlisted_cloud"
+                elif regime == "metered":
+                    regime = "known_cloud"
+                return tuple(float(x) for x in rates), (int(cliff) if cliff else None), regime  # type: ignore[arg-type]
         except Exception:
             pass  # fall through to the inline catalog
     if str(engine_mode or "").lower() == "local" or str(provider or "").strip().lower() in _PENRO_LOCAL_PROVIDERS:
@@ -3463,7 +3463,7 @@ class LiveCompactEngine(ContextEngine):
         preset = _resolve_penro_preset(self.config.get("penro_preset"))
         rates, cliff, regime = _penro_rate_card(
             self._model, engine_mode=str(self.config.get("engine_mode") or ""),
-            provider=self._provider)
+            provider=self._provider, config=self.config)
         override = self.config.get("fold_conservatism") if "fold_conservatism" in self._explicit_config else None
         lam, hyst, _fidelity = resolve_penro_lambda(
             self._model, override=override, preset=preset,

@@ -503,6 +503,9 @@ class TestL3Fold(HostSimulationTestCase):
 
         persisted.append({"role": "user", "content": "第一阶段任务：连续检查模块 A 到 J（不允许跨阶段）"})
         for r in range(1, 11):
+            # With ingress_offload off, 300-line rounds keep the done pool
+            # (~50k tokens) large enough for Penro payback while latest stays
+            # under the usable window (no spurious urgent).
             body = "\n".join(make_lines(300, f"stageA-round{r:02d}-uniqueToken{r}", width=60))
             if r <= 8:
                 folded_raw_markers.append(f"stageA-round{r:02d}-uniqueToken{r}")
@@ -512,7 +515,8 @@ class TestL3Fold(HostSimulationTestCase):
         persisted.append({"role": "assistant", "content": "第一阶段前半段检查完成"})
         persisted.append({"role": "user", "content": "第二阶段任务：继续检查模块 K 到 R"})
         for r in range(11, 21):
-            body = "\n".join(make_lines(300, f"stageB-round{r:02d}-uniqueToken{r}", width=60))
+            # Keep stage B small so the active suffix rewrite cost stays low.
+            body = "\n".join(make_lines(30, f"stageB-round{r:02d}-uniqueToken{r}", width=60))
             tail_raw_markers.append(f"stageB-round{r:02d}-uniqueToken{r}")
             persisted.extend(make_tool_round(r, 2, "bash", body))
         # In real model tool loops, request_messages tail is a tool result (not an assistant message).
@@ -523,6 +527,7 @@ class TestL3Fold(HostSimulationTestCase):
     def test_l3_invite_fold_and_atomic_rejection(self) -> None:
         engine, _ = self.make_engine(
             config={
+                "ingress_offload": False,  # keep stage-A bodies intact so the done pool is large enough for Penro economics
                 "local_cut": False,  # isolate L3 behavior from L2 cuts
                 "min_fold_saving": 2000,
                 "fold_cooldown_calls": 2,
@@ -530,6 +535,9 @@ class TestL3Fold(HostSimulationTestCase):
             }
         )
         persisted, folded_markers, tail_markers = self.build_l3_history()
+        # Option A: routine (econ) invitations only fire on a pure-text final-reply
+        # tail; the history ends on a tool result, so close the model's turn first.
+        persisted.append({"role": "assistant", "content": "检查完成。"})
         persisted_snapshot = copy.deepcopy(persisted)
 
         engine.update_from_response({"prompt_tokens": 80000, "completion_tokens": 500, "total_tokens": 80500})
@@ -542,8 +550,8 @@ class TestL3Fold(HostSimulationTestCase):
             if candidates:
                 notice = message_text(candidates[-1]["content"])
                 proj_with_notice = proj
-                # Notice must be ephemeral and attached to the last tool or genuine user message (never a new row).
-                self.assertIn(proj[-1]["role"], ("user", "tool"))
+                # Notice must be ephemeral and attached to the final text tail (never a new row).
+                self.assertEqual(proj[-1]["role"], "assistant")
                 self.assertIn("<live_compact_notice>", message_text(proj[-1]["content"]))
                 self.assertIn("not a user message", message_text(proj[-1]["content"]))
                 break

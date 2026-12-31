@@ -94,6 +94,27 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
     def _changes(labels: list[str]) -> list[dict[str, Any]]:
         return [{"start_id": lbl, "text": f"Stage summary for {lbl}: work done, next step recorded."} for lbl in labels]
 
+    def _drive_until_grant(self, engine: LiveCompactEngine, msgs: list[dict[str, Any]], max_calls: int = 60):
+        """Drive select_context until a grant exists.
+
+        First try with the original tail (urgent grants attach to tool/user
+        tails); if no grant appears, append a pure-text assistant tail and
+        drive again (econ grants only fire on a final-text turn).
+        """
+        result = None
+        for _ in range(max_calls):
+            result = engine.select_context(msgs)
+            if engine._grant is not None:
+                return result
+        if not msgs or msgs[-1].get("role") != "assistant" or msgs[-1].get("tool_calls"):
+            msgs.append({"role": "assistant", "content": "Done."})
+        for _ in range(max_calls):
+            result = engine.select_context(msgs)
+            if engine._grant is not None:
+                return result
+        return result
+        return result
+
     def _fold(self, engine: LiveCompactEngine, msgs: list[dict[str, Any]], changes: list[dict[str, Any]]) -> dict[str, Any]:
         return json.loads(engine.handle_tool_call(
             "live_compact_context",
@@ -119,7 +140,7 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
 
     def test_fold_maxchange_econ_grant_rejects_5_changes(self) -> None:
         engine, _shadow, _sid, msgs = self._make_l3_session()
-        proj = engine.select_context(msgs)
+        proj = self._drive_until_grant(engine, msgs)
         self.assertIsNotNone(proj)
         assert proj is not None
         notice = self._notice_text(proj)
@@ -139,7 +160,7 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
 
     def test_fold_maxchange_urgent_grant_accepts_8_changes(self) -> None:
         engine, _shadow, _sid, msgs = self._make_urgent_session()
-        proj = engine.select_context(msgs)
+        proj = self._drive_until_grant(engine, msgs)
         self.assertIsNotNone(proj)
         assert proj is not None
         notice = self._notice_text(proj)
@@ -156,7 +177,7 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
 
     def test_fold_maxchange_urgent_grant_rejects_9_changes(self) -> None:
         engine, _shadow, _sid, msgs = self._make_urgent_session()
-        proj = engine.select_context(msgs)
+        proj = self._drive_until_grant(engine, msgs)
         self.assertIsNotNone(proj)
         assert engine._grant is not None
         self.assertEqual(engine._grant["max_changes"], 8)
@@ -167,7 +188,7 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
 
     def test_fold_maxchange_retry_inherits_econ_cap(self) -> None:
         engine, _shadow, _sid, msgs = self._make_l3_session()
-        proj = engine.select_context(msgs)
+        proj = self._drive_until_grant(engine, msgs)
         self.assertIsNotNone(proj)
         assert engine._grant is not None
         self.assertEqual(engine._grant["max_changes"], 4)
@@ -182,7 +203,9 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
         # Expire the superseded grant by hand: handle_tool_call does not advance
         # _call_idx, so a retry grant would otherwise lapse with the original grant.
         engine._grant = None
-        proj2 = engine.select_context(msgs)
+        if msgs and msgs[-1].get("role") == "assistant" and msgs[-1].get("content") == "Done.":
+            msgs.pop()  # retry notices attach to tool/user tails only
+        proj2 = engine.select_context(msgs)  # retry grant lives one call only
         self.assertIsNotNone(proj2)
         assert proj2 is not None
         notice = self._notice_text(proj2)
@@ -198,7 +221,9 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
         self.assertIn("cap of 4", str(over["error"]))
         # Rejection refreshed the retry grant (still 4); re-invite, then fold 4.
         engine._grant = None
-        proj3 = engine.select_context(msgs)
+        if msgs and msgs[-1].get("role") == "assistant" and msgs[-1].get("content") == "Done.":
+            msgs.pop()  # retry notices attach to tool/user tails only
+        proj3 = engine.select_context(msgs)  # retry grant lives one call only
         self.assertIsNotNone(proj3)
         assert engine._grant is not None
         self.assertEqual(engine._grant["max_changes"], 4)
@@ -208,7 +233,7 @@ class FoldMaxChangeTests(_tlc._BaseTestCase):
 
     def test_fold_maxchange_retry_inherits_urgent_cap(self) -> None:
         engine, _shadow, _sid, msgs = self._make_urgent_session()
-        proj = engine.select_context(msgs)
+        proj = self._drive_until_grant(engine, msgs)
         self.assertIsNotNone(proj)
         assert engine._grant is not None
         self.assertEqual(engine._grant["max_changes"], 8)

@@ -1,7 +1,6 @@
 # NEXT — 对齐 DSH-live-compact 1.4.1 / Penro Loop 1.2.1 工作单
 
-2026-12-31 凌晨留。给下一位维护者（Hermes）：先读本文件 + skill `hermes-live-compact-maintenance`。
-当前状态：**v1.0.5 已发布并同步三台机器**；本文件里的工作**尚未开始改代码**（当日只讨论）。
+> **状态（2026-12-31 晚）**：P0 + P1 全部已实现并合并到本地 `main`（10 个 worktree 并行，父级合并验收），**未提交 tag、未 push、未部署**——等用户确认后按 §6 发布。已定决策：1=A（默认 `metered`，local 显式）、2=全估计器含 experimental、3=A（仅纯文本最终回合发邀请）、4=A（价目快照随发布，不做自动拉价）、5=`plugin.yaml` 升 0.3.0。验收：6 文件套件 86 passed / 1 个已知基线失败（`test_register_and_abc_surface`）；新增 8 个测试文件 98 passed；`node --check`、TROUBLESHOOTING 两份一致；DEFAULTS 键数 71（文档已对齐）。
 仓库根目录：本地工作副本（git `main`，最新 commit 388e203，tag v1.0.5）。
 
 ---
@@ -118,13 +117,13 @@ due:  rent积累 ≥ c_fix 且 rent·paybackCalls ≥ c_fix（并且过占用地
 
 ---
 
-## 4. 待用户确认（别擅自定）
+## 4. 已确认的决定（2026-12-31）
 
-1. `billing_mode` 默认值与 `auto` 判定：本机模型是内网代理 → 上游 `auto` 可能判 local；用户已说本地 L2/L3 必须照常。倾向：默认 `metered`（保持现状行为）或 `auto` 但 local 只由显式配置触发。**需再问。**
-2. Penro 范围：只做 c_fix/kRt/rent/payback（推荐）？还是全估计器（τ/q/presets latest|paper-v1|experimental）？`λ`、`h`、`cliff` 要不要？
-3. L3 提转化的手段（讨论过未拍板）：仅在"纯文本最终回复"回合发邀请 / forced zone（0.70u~u）连续无视 2 次后 auto_fold（写占位摘要＋fold:<id> 指针，每次最多 1 块）/ 直接调低门槛让占用保持更低。
-4. 价目表更新：发布时打包快照 + 每周 cron 拉价（候选源 LiteLLM `model_prices_and_context_window.json` 或 OpenRouter `/api/v1/models`）要不要做、谁跑。
-5. 是否把 `plugin.yaml` 从 0.2.0 升 0.3.0 一并做（建议做）。
+1. `billing_mode` 默认 `metered`（A）；`local` 只由显式配置触发；`flat` → rent=0 只剩 urgent。
+2. Penro **全估计器**：τ/q/步长统计/比率学习/三 preset（latest + paper-v1 + **experimental** 全做）/λ/h/cliff/rent/k\*/三池/piggyback/archiveMisses/冻结，全部实现。
+3. L3 邀请时机选 **A**：仅在纯文本最终回合发常规邀请（urgent/retry 例外）。
+4. 价目表只随发布打包快照（A），不做自动拉价。
+5. `plugin.yaml` 已升 0.3.0。
 
 ---
 

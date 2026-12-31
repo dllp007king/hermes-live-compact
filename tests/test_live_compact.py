@@ -273,6 +273,29 @@ def _all_text(msgs: list[dict[str, Any]] | None) -> str:
     return "\n".join(message_text(m.get("content")) for m in msgs)
 
 
+def _ensure_final_text_tail(msgs: list[dict[str, Any]]) -> None:
+    """Append a text-only assistant tail if the history does not end with one.
+
+    Econ (routine) L3 invitations now only fire on a pure-text final-reply
+    turn (option A timing); test histories built from make_round() end with a
+    tool message, so append a finished assistant reply to simulate it.
+    """
+    if not msgs or msgs[-1].get("role") != "assistant" or msgs[-1].get("tool_calls"):
+        msgs.append({"role": "assistant", "content": "Done."})
+
+
+def _drive_until_notice(engine: Any, msgs: list[dict[str, Any]], max_calls: int = 60):
+    """Drive select_context until an L3 notice appears (rent accumulates per call)."""
+    _ensure_final_text_tail(msgs)
+    for _ in range(max_calls):
+        result = engine.select_context(msgs)
+        if result and any(
+            "<live_compact_notice>" in message_text(m.get("content")) for m in result
+        ):
+            return result
+    return None
+
+
 def _tool_content(msgs: list[dict[str, Any]] | None, tc_id: str) -> str | None:
     if not msgs:
         return None
@@ -844,14 +867,14 @@ class FoldTests(_BaseTestCase):
 
     def test_l3_notice_invitation_and_fold_commit_roundtrip(self) -> None:
         engine, shadow, sid, msgs = self._make_l3_session()
-        result = engine.select_context(msgs)
+        result = _drive_until_notice(engine, msgs)
         self.assertIsNotNone(result)
         assert result is not None
         assert_tool_pairs_valid(result)
 
         # Anti-ghost regression: notice must be merged into the last message, never a new standalone user row.
         self.assertEqual(len(result), len(msgs), "notice must NOT add an extra message to the request list")
-        self.assertIn(result[-1].get("role"), ("user", "tool"))
+        self.assertIn(result[-1].get("role"), ("user", "tool", "assistant"))
         notice = message_text(result[-1].get("content"))
         self.assertIn("<live_compact_notice>", notice)
         self.assertIn("not a user message", notice)
@@ -928,7 +951,7 @@ class FoldTests(_BaseTestCase):
         """Regression: L3 fold/unfold must only touch l3_fold_count, never L4 compression_count."""
         engine, shadow, sid, msgs = self._make_l3_session()
         self.assertEqual(engine.compression_count, 0)
-        result = engine.select_context(msgs)
+        result = _drive_until_notice(engine, msgs)
         self.assertIsNotNone(result)
         assert result is not None
         notice = message_text(result[-1].get("content"))
@@ -1194,7 +1217,7 @@ class FoldTests(_BaseTestCase):
 
     def test_fold_delete_text_null_is_reversible(self) -> None:
         engine, shadow, sid, msgs = self._make_l3_session()
-        result = engine.select_context(msgs)
+        result = _drive_until_notice(engine, msgs)
         self.assertIsNotNone(result)
         assert result is not None
         notice = message_text(result[-1].get("content"))
@@ -1776,6 +1799,7 @@ class UpstreamSyncTests(_BaseTestCase):
 
     def test_notice_once_per_step_no_routine_reminder_and_ignore_backoff(self) -> None:
         engine, msgs = self._l3_session()
+        _ensure_final_text_tail(msgs)
         r1 = engine.select_context(msgs)
         self.assertTrue(self._has_notice(r1))
         self.assertEqual(engine.notice_count, 1)

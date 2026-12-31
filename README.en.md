@@ -150,7 +150,7 @@ The model folds on the current turn (no extra summary request). A fold is only o
 
 Batch size is per tier: routine (econ) folds accept up to `max_changes_econ` (default 4) `changes` per submission, urgent folds up to `max_changes_urgent` (default 8); a `retry` inherits the original grant's tier. Invitations are only issued on **pure-text final turns** (no tool calls pending), one per step.
 
-Economics are rate-based (`economics: "penro"`, `c_fix` / `kRt` / `rent` / payback from a normalized `[1, c, o]` rate card). `billing_mode` selects the card: `metered` (default, built-in USD/1M price snapshot, overridable via `price_overrides`), `local` (explicit; local models priced by time cost — `C_h = local_power_kw * local_kwh_price_usd + local_depreciation_usd_per_hour`, `c = C_h / 3600`, `r_in = c*1e6 / local_prefill_tok_s`, `r_cr = c*1e6 / (cache_read_speed_ratio * local_prefill_tok_s)`, `r_out = c*1e6 / local_decode_tok_s`, defaults ≈ `[0.085, 0.0085, 2.12]` USD/1M; L2/L3 still work normally), or `flat` (subscription: marginal price 0, so `rent = 0` — routine economics never fires, urgent only). `penro_preset` picks the estimator preset: `latest` (default, no archive-miss decay), `paper-v1`, or `experimental` (archive-miss decay).
+Economics are rate-based (`c_fix` / `kRt` / `rent` / payback from a normalized `[1, c, o]` rate card). `billing_mode` selects the card: `metered` (default, built-in USD/1M price snapshot, overridable via `price_overrides`), `local` (explicit; local models priced by time cost — `C_h = local_power_kw * local_kwh_price_usd + local_depreciation_usd_per_hour`, `c = C_h / 3600`, `r_in = c*1e6 / local_prefill_tok_s`, `r_cr = c*1e6 / (cache_read_speed_ratio * local_prefill_tok_s)`, `r_out = c*1e6 / local_decode_tok_s`, defaults ≈ `[0.085, 0.0085, 2.12]` USD/1M; L2/L3 still work normally), or `flat` (subscription: marginal price 0, so `rent = 0` — routine economics never fires, urgent only). `penro_preset` picks the estimator preset: `latest` (default, no archive-miss decay), `paper-v1`, or `experimental` (archive-miss decay).
 
 ### L4: Physical-window fallback (Official Fallback)
 
@@ -190,7 +190,7 @@ Result: message count unchanged, user–tool pairing unchanged, identical wire b
 
 ## Configuration Reference
 
-All 72 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under `context.live_compact:`. Highlights:
+All 71 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under `context.live_compact:`. Highlights:
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -208,7 +208,7 @@ All 72 keys correspond one-to-one with `DEFAULTS` in `engine.py` and live under 
 | `usable_window_cap` | `0` | Upstream `penroUsableWindow`: caps the usable window to `min(threshold line, cap)` when `> 0`, shifting L2 start/`big_gate`/pressure line/urgent margin/economic gates earlier while leaving the L4 threshold untouched |
 | `max_changes_econ` / `max_changes_urgent` | `4` / `8` | Per-submission `changes` cap for routine / urgent folds; `retry` inherits the original grant's tier |
 | `billing_mode` | `"metered"` | `metered` (default, priced snapshot) / `local` (explicit, time-cost rate card) / `flat` (rent = 0, urgent only) |
-| `economics` / `penro_preset` | `"penro"` / `"latest"` | Rate-based economics vs. legacy heuristic; estimator preset (`latest` / `paper-v1` / `experimental`) |
+| `penro_preset` | `"latest"` | Estimator preset (`latest` / `paper-v1` / `experimental`) |
 | `local_power_kw` / `local_kwh_price_usd` / `local_depreciation_usd_per_hour` | `0.6` / `0.085` / `0.56` | Local time-cost card inputs (kW, USD/kWh, USD/h depreciation) |
 | `local_prefill_tok_s` / `local_decode_tok_s` | `2000` / `80` | Local prefill / decode speeds (token/s) driving `r_in` / `r_out` |
 | `cache_read_speed_ratio` / `cache_write_multiplier` | `10.0` / `1.0` | Cache-read speed vs. prefill; cache-write price multiplier |

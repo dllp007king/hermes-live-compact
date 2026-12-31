@@ -49,9 +49,29 @@ class FoldCounterTests(_BaseTestCase):
         assert_tool_pairs_valid(msgs)
         return engine, shadow, sid, msgs
 
+    def _drive_until_grant(self, engine: LiveCompactEngine, msgs: list[dict[str, Any]], max_calls: int = 60):
+        """Drive select_context until a grant exists.
+
+        First try with the original tail (urgent grants attach to tool/user
+        tails); if no grant appears, append a pure-text assistant tail and
+        drive again (econ grants only fire on a final-text turn).
+        """
+        result = None
+        for _ in range(max_calls):
+            result = engine.select_context(msgs)
+            if engine._grant is not None:
+                return result
+        if not msgs or msgs[-1].get("role") != "assistant" or msgs[-1].get("tool_calls"):
+            msgs.append({"role": "assistant", "content": "Done."})
+        for _ in range(max_calls):
+            result = engine.select_context(msgs)
+            if engine._grant is not None:
+                return result
+        return result
+
     def _three_range_changes(self, engine: LiveCompactEngine, msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Build three disjoint two-label ranges from the grant issued by select_context."""
-        result = engine.select_context(msgs)
+        result = self._drive_until_grant(engine, msgs)
         self.assertIsNotNone(result)
         grant = engine._grant
         self.assertIsNotNone(grant, "select_context must issue a fold grant")
