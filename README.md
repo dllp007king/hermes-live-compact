@@ -350,7 +350,7 @@ enabled_toolsets:
 3. **构造函数显式 `config` 字典**（`LiveCompactEngine(config={...})`，`_build_initial_config` 中最后合并进 `self.config`）：覆盖 `DEFAULTS` 和 `LC_*` 环境变量；Hermes 以目录插件方式无参构造时通常为空 `{}`。
 4. **Hermes 配置文件**（在 `on_session_start` 时由 `_load_hermes_file_config` 调用 `hermes_cli.config.load_config()` 读取，晚于 `__init__`）：
    - 读取位置按顺序二选一：优先 `config.yaml` 中的 **`context.live_compact:`** 块（`context:` 下的子键 `live_compact`，下划线，与 `context.engine` 平级）；若该块不是字典，则回退尝试**顶层 `live_compact:`** 块。两处都写时只用 `context.live_compact`。
-   - **过滤规则**：接受 `DEFAULTS` 中的 57 个键（见下文「配置项总表」）以及别名 `shadow_root`，且该键未被构造函数显式 `config` 字典或 `LC_*` 环境变量固定。其他未知键在 YAML 文件里会被**静默忽略**。字符串形式的布尔值（如 `"false"`）会自动解析为布尔值，加不加引号均可。
+   - **过滤规则**：接受 `DEFAULTS` 中的 72 个键（见下文「配置项总表」）以及别名 `shadow_root`，且该键未被构造函数显式 `config` 字典或 `LC_*` 环境变量固定。其他未知键在 YAML 文件里会被**静默忽略**。字符串形式的布尔值（如 `"false"`）会自动解析为布尔值，加不加引号均可。
    - **与 `LC_*` 的覆盖关系（重要）**：整体优先级从高到低为：**构造函数显式 `config` 字典 > `LC_*` 环境变量（仅限已显式设置的那些键） > `config.yaml`（`context.live_compact` / 顶层 `live_compact`）> `DEFAULTS`**。`LC_*` 环境变量会优先于文件配置，不会被文件配置覆盖。
    - 若 `threshold_percent` / `threshold_tokens` 出现在文件配置中且未被显式 `config` 固定，还会同步刷新实例属性 `self.threshold_percent` / `self.threshold_tokens`。
 
@@ -474,7 +474,7 @@ context:
 
 - **卡片内容**：抽取用户约束、错误行、带真实 `tool_call_id` 的工具证据，拼成以 `Spine extract.` 开头的卡片（`KEEP` 字符预算内置为 **7000** 字符）。
 - **触发时机**（以下阈值未显式配置时**按可用窗口 `usable` 比例缩放**，与上游 DSH / Penro Loop 一致；显式配置 `l2_min_tokens` / `l2_turn_end_min_tokens` 时按显式值覆盖）：
-  - `usable = threshold_tokens`（即 `context_length × threshold_percent`，也就是 L4 阈值线）。
+  - `usable = min(context_length − output_reserve_tokens, 阈值线, usable_window_cap)`（≥ 0 钳制；阈值线 = `threshold_tokens`，即 `context_length × threshold_percent`；`usable_window_cap` 为 0 时不封顶）。`output_reserve_tokens` 默认 **0**，不改变现有行为；该组成只影响 L2 起线 / `big_gate` / 压力线 / urgent 余量 / L3 经济门槛，**不动 L4 的阈值线**。
   - **起线**：`l2_min_tokens_eff = min(usable - margin, max(min(48000, 0.55*usable), 0.30*usable))`（200k 窗口 ≈ **48,000**，1M 窗口 ≈ **252,000**）；`l2_turn_end_min_tokens_eff = l2_min_tokens_eff × 20000 // 48000`（沿用默认比例 5/12；200k 窗 ≈ 20,000）。
   - **轮中修剪**：当投影 token 估算值 `>= l2_min_tokens_eff`（比较符是 `>=`）时触发轮中修剪；非 drain 的轮中触发**每次 `select_context` 最多切 1 段**，且要求单段净省 `saved >= l2_mid_turn_min_gain`（默认 **8,000** token），并受轮中冷却间隔 `l2_cooldown_calls`（默认 **4** 次请求）约束 —— **压力区（`pressure`）内绕过该冷却**。
   - **轮末 drain**：`on_turn_complete` 置位 `_turn_end_pending` 后，下一次 `select_context` 会消费该标记；若 `total_tok >= l2_turn_end_min_tokens_eff`（`>=`）则进入 drain，单次最多连续切 **8 段**。每切一段后，若满足 `total_tok <= keep_round_tokens`（默认 **32,000**）或 `total_tok < l2_min_tokens_eff` 即停止继续 drain（若 `total_tok` 仍 `>= l2_min_tokens_eff`，后续每段仍须满足 `l2_mid_turn_min_gain`）。
@@ -515,7 +515,7 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
    - 模型成功提交折叠后，`_ignore_streak` 清零，并重置基础冷却 `_next_invite_call = _call_idx + fold_cooldown_calls`。
    - **折叠后静默期**：成功后记 `_post_fold_until = _call_idx + post_fold_gap_calls`（默认 **8** 次调用），期间常规档不再发邀请（`urgent` / `retry` 不受限）；`post_l3_gap_calls`（默认 **4**）用于 L3 与其它提示之间的互斥间隔。
 3. **`<live_compact_notice>` 邀请机制**：
-   - 满足经济与冷却条件时，插件把便签**临时并入发给模型的消息列表最末一条 `tool`/`user` 消息的尾部**（`_attach_notice_to_tail`），**绝不新增独立 `role="user"` 行**（防幽灵请求，见下文）。
+   - 满足经济与冷却条件且当前是**纯文本最终回合**时，插件把便签**临时并入发给模型的消息列表最末一条 `tool`/`user` 消息的尾部**（`_attach_notice_to_tail`），**绝不新增独立 `role="user"` 行**（防幽灵请求，见下文）。
    - 这条便签**仅本次 API 请求可见**，**绝不写入 Hermes 会话历史**（通过投影实现，下一轮如果不需要就不会再出现）。
    - 邀请中的可折叠位置使用形如 **`g0001`** 的标签（**本次邀请内的连续位置编号**，每次 fold 或新 user 消息后重新编号）。模型只能折叠**邀请里同一连续段内**的区间，不能跨段乱折。
    - **retry 授权**：fold 提交被拒或 `find` 命中后，会把当时那批标签/键存为一次性 `_retry_grant`；下一次 `select_context` 立刻发一条只含这些 span 的复核邀请（`mode=retry`），标签按最新投影重算；`_fold_err` 的 hint 同时附上 `_recommend_ranges()` 给出的当前可折 top 区间（含 token 估算），可直接照抄。
@@ -533,6 +533,14 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 5. **Urgent 防爆窗模式（上游 `hardUrgent` 定义）**：`brakingMargin = clamp(max(braking_p90_mult*gP90, gMax) + braking_padding_tokens, braking_min_tokens, min(braking_max_fraction*usable, braking_max_tokens))`（默认 `max(2*gP90, gMax)+400`，夹在 **12,000 ~ min(0.35*usable, 24,000)** 之间；`gP90`/`gMax` 是本会话观测到的单步 token 增量分位/最大值，样本不足时退回 `hard_urgent_margin_tokens` 固定值口径）。当 `usable - last_prompt_tokens <= brakingMargin` 且剩余空间仍在单调收窄（或已 `<= gMax + 400`）时进入 urgent 模式：**绕过经济门槛**（`saved >= urgent_min_relief` 即可）、便签改为 `Low headroom (~NK before limit). Fold now.` 并去掉"可忽略"一句、冷却仅隔 `urgent_gap_calls`（默认 **4** 次调用，每步可重发一次）。
 6. **摘要长度限制**：`fold_max_chars` 默认 **32,000** 字符，限制单段摘要的最大长度。
 7. **压力区（`pressure`）与 L2 的联动**：`pressure_start = usable - brakingMargin`，`last_prompt_tokens >= pressure_start` 即为压力区；压力区内 L2 轮中冷却被绕过、L3 走 urgent 档、L2 不再被 `big_gate` 提前挡住。压力区之前常规档可有条件跳过（便签里的"可忽略"只存在于常规档）。
+
+8. **价目与经济学（rate 版）**：常规档的 `c_fix` / `kRt` / `rent` / 回本判定按价目卡的归一化三价 `[1, c, o]` 计算（`r_cr = 0` 时 `c` 退回 0.05；L3 钳制 `c* = min(c, 0.10)`、`o* = max(o, 50·c*)`），`rent` 按每步省下的 token 累积，`rent` 积累达到 `c_fix` 且回本次数达标才发常规邀请。价目卡按 `billing_mode` 取：
+   - `metered`（默认）：有标价模型取内置价目快照（USD/1M），`price_overrides` 可按模型名覆盖 `[input, cache_read, output]`；
+   - `local`（显式开启）：本地模型按**时间成本**折算成同单位三价，L2/L3 仍照常工作；综合小时成本 `C_h = local_power_kw × local_kwh_price_usd + local_depreciation_usd_per_hour`（电费 + 折旧，默认 `0.6 × 0.085 + 0.56 ≈ 0.611` USD/h），`c = C_h / 3600`，`r_in = c×1e6 / local_prefill_tok_s`、`r_cr = c×1e6 / (cache_read_speed_ratio × local_prefill_tok_s)`、`r_out = c×1e6 / local_decode_tok_s`（缓存写价再乘 `cache_write_multiplier`）；默认约 `[0.085, 0.0085, 2.12]` USD/1M，归一化 `[1, 0.10, 25]`；
+   - `flat`（包月 / coding plan）：边际 token 价为 0 → `rent = 0`，常规经济档永不触发，只剩 urgent 档（绕过经济门槛）。
+   `economics` 选判定口径：`penro`（默认，rate 版）或 `simple`（旧启发式）；`penro_preset` 选估计器预设：`latest`（默认，归档 miss 不衰减估计）、`paper-v1`（论文口径）、`experimental`（归档 miss 触发估计衰减）。
+9. **单次提交批次上限（按档）**：常规档 `max_changes_econ` 默认 **4**，urgent 档 `max_changes_urgent` 默认 **8**；`retry` 继承原 grant 的档位上限。工具 schema 的 `changes` 仍是 1–8，但实际上限以邀请里写明的档位为准，超限提交会被拒并提示上限。
+10. **邀请时机**：L3 邀请只在**纯文本最终回合**发出（本轮已无待执行的工具调用、尾部是可附着的文本回合）；工具调用中间态不发邀请，避免打断正在进行的工具链。一步一邀请、冷却与退避见下。
 
 ### L4：物理窗口兜底（`should_compress` + `compress`）
 
@@ -583,7 +591,7 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 
 ## 配置项总表
 
-以下 **57 个键**与 `engine.py` 中 `DEFAULTS` 字典的键**一一对应**，不多不少。它们均可放在 `config.yaml` 的 `context.live_compact:` 下（代码只把 `k in DEFAULTS` 的键合并进 `self.config`；未列出的键名如 `shadow_root` 在 YAML 中会被忽略）。其中只有 `enabled`、`shadow_dir`、`keep_rounds`、`l2_min_tokens`、`keep_round_tokens`、`engine_mode` 这 6 个键有对应的 `LC_*` 环境变量（另加 `LC_SHADOW_ROOT` 别名和会同时改两个 L2 阈值的 `LC_MIN_TOKENS`，详见上文「细粒度参数配置」）。完整可注释模板见 `config.example.yaml`。
+以下 **72 个键**与 `engine.py` 中 `DEFAULTS` 字典的键**一一对应**，不多不少。它们均可放在 `config.yaml` 的 `context.live_compact:` 下（代码只把 `k in DEFAULTS` 的键合并进 `self.config`；未列出的键名如 `shadow_root` 在 YAML 中会被忽略）。其中只有 `enabled`、`shadow_dir`、`keep_rounds`、`l2_min_tokens`、`keep_round_tokens`、`engine_mode` 这 6 个键有对应的 `LC_*` 环境变量（另加 `LC_SHADOW_ROOT` 别名和会同时改两个 L2 阈值的 `LC_MIN_TOKENS`，详见上文「细粒度参数配置」）。完整可注释模板见 `config.example.yaml`。
 
 > **类型注意**：YAML 中的布尔值请直接写 `true` / `false`，**不要加引号**写成 `"false"`——除 `LC_ENABLED` 外，代码对配置布尔值直接用 `bool(value)` 判断（`local_cut` / `ingress_offload` / `stage_fold` 等开关若传入非空字符串 `"false"` 会被当成真值）。
 
@@ -630,6 +638,7 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 | `l2_start_ratio` | float | `0.30` | 无 | 未显式配置 `l2_min_tokens` 时，L2 起线占可用窗口的比例（对齐上游 `hybridL2Start`） |
 | `l2_start_ratio_cap` | float | `0.55` | 无 | 小窗口时起线绝对值的封顶比例（`min(l2_start_floor, cap*usable)`） |
 | `l2_start_floor` | int | `48000` | 无 | 起线比例的绝对基准（200k 窗口下 `0.30*usable` 恰为 48000） |
+| `output_reserve_tokens` | int | `0` | 无 | 输出预留：`usable = min(context_length − output_reserve_tokens, 阈值线, usable_window_cap)`（≥ 0 钳制）；默认 0 不改变行为，不动 L4 阈值线 |
 | `usable_window_cap` | int | `0` | 无 | 对齐上游 `penroUsableWindow`：`>0` 时把可用窗口 `usable` 封顶到该值（有效值 `min(阈值线, cap)`），L2 起线/`big_gate`/压力线/urgent 余量/经济门槛全部随之按更小窗口提前；**不修改 L4 阈值 `threshold_tokens`**，因此触发点永久低于 L4 线，不会锁死 |
 
 > 补充：L2 卡片内 `KEEP` 段的字符预算为内置常量 **7000** 字符。
@@ -645,6 +654,8 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 | `fold_cooldown_calls` | int | `8` | 无 | L3 折叠邀请的基础冷却调用次数；忽略提醒后冷却按 `min(32, base * 2**...)` 退避 |
 | `hard_urgent_margin_tokens` | int | `0`（auto） | 无 | `0` = 跟随上游 `brakingMargin`（见下）；`>0` 时用固定绝对紧急余量（距窗口剩余空间 `<= 该值` 进 urgent 模式） |
 | `fold_max_chars` | int | `32000` | 无 | 单段折叠摘要允许的最大字符数（代码下限 `max(256, v)`，工具参数校验上限） |
+| `max_changes_econ` | int | `4` | 无 | 常规（econ）档单次 `fold` 提交的 `changes` 上限（邀请里写 1~4） |
+| `max_changes_urgent` | int | `8` | 无 | urgent 档单次 `fold` 提交的 `changes` 上限（邀请里写 1~8）；`retry` 继承原 grant 的档位上限 |
 | `fold_retry` | bool | `true` | 无 | fold 校验失败或 `find` 命中后，下一轮发一次 scoped retry 邀请（只含失败/命中的标签，附推荐区间） |
 | `urgent_min_relief` | int | `256` | 无 | urgent/retry 档绕过经济门槛后的最小净省 token（上游 `MIN_URGENT_RELIEF`） |
 | `urgent_gap_calls` / `urgent_cooldown_calls` | int | `4` / `4` | 无 | 两次 urgent 邀请的最小间隔（每步可重发一次）及 urgent 冷却 |
@@ -654,6 +665,25 @@ L3 不额外发起独立的 LLM 摘要请求，而是让模型**搭车当前轮*
 | `fold_occupancy_floor` / `fold_occupancy_ratio` / `fold_occupancy_cap` | int/float/int | `16000` / `0.08` / `96000` | 无 | 常规档占位门槛：`latest >= min(0.45*usable, cap, floor + ratio*usable)` |
 | `fold_relief_ratio` / `fold_relief_cap_ratio` / `fold_relief_min` / `fold_relief_max` | float/float/int/int | `0.04` / `0.20` / `12000` / `32000` | 无 | 常规档 `minRelief = min(cap_ratio*usable, clamp(min, max, ratio*usable))` |
 | `fold_self_pay_ratio` / `fold_min_self_pay` | float/int | `0.10` / `4000` | 无 | 每个 range 必须自付预期摘要成本（`ratio` 比例 / `min_self_pay` 绝对下限） |
+
+### L3 经济学 / 价目
+
+| 键名 | 类型 | 默认值 | 对应环境变量 | 作用说明 |
+| --- | --- | --- | --- | --- |
+| `economics` | str | `"penro"` | 无 | L3 判定口径：`penro`（rate 版 `c_fix` / `rent` / 回本）或 `simple`（旧启发式） |
+| `billing_mode` | str | `"metered"` | 无 | 计费口径：`metered`（默认，按标价取价目卡）/ `local`（显式，本地时间成本费率卡，L2/L3 照常）/ `flat`（包月，`rent=0`，常规档永不触发，只剩 urgent） |
+| `local_power_kw` | float | `0.6` | 无 | 本地整机功耗（kW），折算电费 |
+| `local_kwh_price_usd` | float | `0.085` | 无 | 电价（USD/kWh） |
+| `local_depreciation_usd_per_hour` | float | `0.56` | 无 | 设备折旧折算的每小时成本（USD/h） |
+| `local_prefill_tok_s` | int | `2000` | 无 | 本地 prefill 速度（token/s），决定 `r_in` |
+| `local_decode_tok_s` | int | `80` | 无 | 本地 decode 速度（token/s），决定 `r_out` |
+| `cache_read_speed_ratio` | float | `10.0` | 无 | 缓存读速度相对 prefill 的倍数（决定 `r_cr`） |
+| `cache_write_multiplier` | float | `1.0` | 无 | 缓存写价相对缓存读价的倍数 |
+| `penro_preset` | str | `"latest"` | 无 | 估计器预设：`latest`（默认，归档 miss 不衰减）/ `paper-v1`（论文口径）/ `experimental`（归档 miss 衰减估计） |
+| `active_work_hysteresis` | float | `2.0` | 无 | active 区迟滞倍数，避免 done/active 边界抖动 |
+| `price_overrides` | dict | `{}` | 无 | 模型名 → `[input, cache_read, output]`（USD/1M），覆盖内置价目快照 |
+
+> 本地费率卡公式：`C_h = local_power_kw × local_kwh_price_usd + local_depreciation_usd_per_hour`；`c = C_h / 3600`；`r_in = c×1e6 / local_prefill_tok_s`、`r_cr = c×1e6 / (cache_read_speed_ratio × local_prefill_tok_s)`、`r_out = c×1e6 / local_decode_tok_s`。默认约 `[0.085, 0.0085, 2.12]` USD/1M。
 
 ### L4 官方窗口兜底
 
