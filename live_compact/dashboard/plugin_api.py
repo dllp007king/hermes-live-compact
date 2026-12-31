@@ -157,6 +157,8 @@ except Exception:
         "usable_window_cap": 0,
         "stage_fold": True,
         "fold_conservatism": 1.0,
+        "penro_preset": "latest",
+        "active_work_hysteresis": 2.0,
         "rewrite_penalty_ratio": 0.45,
         "min_fold_saving": 12000,
         "fold_cooldown_calls": 8,

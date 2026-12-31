@@ -145,6 +145,8 @@ DEFAULTS: dict[str, Any] = {
     "max_changes_econ": 4,
     "max_changes_urgent": 8,
     "fold_conservatism": 1.0,
+    "penro_preset": "latest",  # latest | paper-v1 | experimental (Penro estimator)
+    "active_work_hysteresis": 2.0,  # rent multiple required for active-work folds
     "rewrite_penalty_ratio": 0.45,
     "min_fold_saving": 12000,
     "fold_cooldown_calls": 8,
@@ -246,6 +248,633 @@ def _coerce_setting_value(key: str, value: Any) -> Any:
     return copy.deepcopy(value) if isinstance(value, (list, dict)) else value
 
 
+# ---------------------------------------------------------------------------
+# Penro estimator (P1-2): rate-based L3 economics, ported from upstream
+# penro-estimators.js / penro-policy.js / penro-presets.js / penro-rates.js
+# (DSH Live Compact 1.4.1 / Penro Loop 1.2.1). The rates module
+# (live_compact/rates.py) is merged from another branch; fall back to a small
+# inline catalog when it is not present so this module stands alone.
+# ---------------------------------------------------------------------------
+def _penro_clamp(v: float, lo: float, hi: float) -> float:
+    return max(lo, min(hi, v))
+
+
+_PENRO_PRESETS = ("latest", "paper-v1", "experimental")
+
+
+def _resolve_penro_preset(value: Any) -> str:
+    v = str(value or "latest").strip().lower()
+    if v == "vnext":
+        return "latest"
+    return v if v in _PENRO_PRESETS else "latest"
+
+
+# Inline fallback catalog: [uncachedIn, cachedIn, output] USD/1M (upstream penro-rates.js).
+_PENRO_INLINE_CATALOG: dict[str, tuple[tuple[float, float, float], int | None]] = {
+    "gpt-6.3-astra": ((8, 0.4, 40), None),
+    "gpt-5.4": ((2.5, 0.25, 15), 272000),
+    "glm-5.3": ((1.4, 0.26, 4.4), None),
+    "glm-5.3-flash": ((0.15, 0.03, 0.5), None),
+    "qwen3.8-flash": ((0.15, 0.016, 0.47), None),
+    "hy3": ((0.14, 0.035, 0.58), None),
+    "hy4": ((0.834, 0.042, 2.501), None),
+    "step-3.7-flash": ((0.2, 0.04, 1.15), None),
+    "claude-opus-4-6": ((5, 0.5, 25), None),
+    "claude-opus-4-7": ((5, 0.5, 25), None),
+    "gpt-5.4-mini": ((0.75, 0.075, 4.5), None),
+    "gpt-4.1-mini": ((0.4, 0.1, 1.6), None),
+    "gpt-4o": ((2.5, 1.25, 10), None),
+    "claude-sonnet-4-5": ((3, 0.3, 15), None),
+    "claude-sonnet-4-6": ((3, 0.3, 15), None),
+    "gemini-helium": ((1.25, 0.125, 10), None),
+    "gemini-pro-orchestrator-neon": ((1.25, 0.125, 10), None),
+    "gemini-4-pro": ((1.25, 0.125, 10), None),
+    "gemini-4-flash": ((0.3, 0.03, 2.5), None),
+    "gemini-2.5-flash-lite": ((0.1, 0.01, 0.4), None),
+    "gemini-2.5-flash": ((0.3, 0.03, 2.5), None),
+    "gemini-2.5-pro": ((1.25, 0.125, 10), 200000),
+    "deepseek-flash": ((0.15, 0.003, 0.6), None),
+    "deepseek-v4-flash": ((0.15, 0.003, 0.6), None),
+    "deepseek-v4.1-flash": ((0.15, 0.003, 0.6), None),
+    "deepseek-v4-pro": ((0.66, 0.022, 1.98), None),
+}
+_PENRO_UNLISTED_CLOUD_RATES: tuple[float, float, float] = (1, 0.05, 5)
+# Local time-cost card (NEXT.md P1-2: decode 80 tok/s, prefill 2000 tok/s,
+# $0.614/h incl. electricity+depreciation) -> normalized [1, 0.10, 25].
+# (Upstream LOCAL_COMPUTE_RATES [10,1,25] normalizes to [1, 0.10, 2.5] -> the
+# flat/coding-plan row, not the local row; do not use it here.)
+_PENRO_LOCAL_COMPUTE_RATES: tuple[float, float, float] = (0.08528, 0.008528, 2.132)
+_PENRO_LOCAL_PROVIDERS = {
+    "ollama", "lmstudio", "lm-studio", "vllm", "llama.cpp", "llamacpp", "mlx",
+    "sglang", "localai", "jan", "koboldcpp", "exo", "tabby", "strata", "local",
+}
+_PENRO_SNAPSHOT_SUFFIX = re.compile(
+    r"-(?:20\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"|20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:preview|exp)-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])"
+    r"|(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))$"
+)
+
+
+def _penro_normalize_model_id(model: Any) -> str:
+    bare = str(model or "").strip().lower().split("/")[-1]
+    if not bare or bare in _PENRO_INLINE_CATALOG:
+        return bare
+    return _PENRO_SNAPSHOT_SUFFIX.sub("", bare)
+
+
+def _penro_rate_card(model: Any, *, engine_mode: str = "", provider: str = "") -> tuple[tuple[float, float, float], int | None, str]:
+    """Return (rates USD/1M, pricingCliffTokens|None, regime) for a model.
+
+    Uses live_compact/rates.py when merged; otherwise the inline catalog.
+    Regime is one of local / known_cloud / unlisted_cloud.
+    """
+    try:
+        from . import rates as _rates_mod  # type: ignore
+    except Exception:
+        try:
+            import rates as _rates_mod  # type: ignore
+        except Exception:
+            _rates_mod = None
+    if _rates_mod is not None:
+        try:
+            if str(engine_mode or "").lower() == "local" or str(provider or "").strip().lower() in _PENRO_LOCAL_PROVIDERS:
+                local = getattr(_rates_mod, "LOCAL_TIME_COST_RATES", None) or _PENRO_LOCAL_COMPUTE_RATES
+                return tuple(float(x) for x in local), None, "local"  # type: ignore[arg-type]
+            key = _penro_normalize_model_id(model)
+            resolver = getattr(_rates_mod, "resolve_price_rates", None) or getattr(_rates_mod, "resolvePriceRates", None)
+            if callable(resolver):
+                rates = resolver(model, None, None)
+                if rates:
+                    cliff_fn = getattr(_rates_mod, "resolve_pricing_cliff", None) or getattr(_rates_mod, "resolvePricingCliff", None)
+                    cliff = cliff_fn(model) if callable(cliff_fn) else None
+                    return tuple(float(x) for x in rates), (int(cliff) if cliff else None), "known_cloud"
+            catalog = getattr(_rates_mod, "MODEL_CATALOG", None) or getattr(_rates_mod, "model_catalog", None)
+            if isinstance(catalog, dict) and key in catalog:
+                entry = catalog[key]
+                if isinstance(entry, dict):
+                    return tuple(float(x) for x in entry["rates"]), (int(entry["pricingCliffTokens"]) if entry.get("pricingCliffTokens") else None), "known_cloud"
+                return tuple(float(x) for x in entry), None, "known_cloud"
+            unlisted = getattr(_rates_mod, "UNLISTED_CLOUD_RATES", None) or _PENRO_UNLISTED_CLOUD_RATES
+            return tuple(float(x) for x in unlisted), None, "unlisted_cloud"  # type: ignore[arg-type]
+        except Exception:
+            pass  # fall through to the inline catalog
+    if str(engine_mode or "").lower() == "local" or str(provider or "").strip().lower() in _PENRO_LOCAL_PROVIDERS:
+        return _PENRO_LOCAL_COMPUTE_RATES, None, "local"
+    key = _penro_normalize_model_id(model)
+    if key in _PENRO_INLINE_CATALOG:
+        rates, cliff = _PENRO_INLINE_CATALOG[key]
+        return rates, cliff, "known_cloud"
+    if key.startswith("gemini-4-"):
+        rates, cliff = _PENRO_INLINE_CATALOG["gemini-4-flash" if "flash" in key else "gemini-4-pro"]
+        return rates, cliff, "known_cloud"
+    return _PENRO_UNLISTED_CLOUD_RATES, None, "unlisted_cloud"
+
+
+def _penro_relative_rates(rates: Any) -> list[float]:
+    """[1, c, o] relative to one cached token; r_cr == 0 falls back to 0.05."""
+    try:
+        r_in, r_c, r_out = (float(rates[0]), float(rates[1]), float(rates[2]))
+    except Exception:
+        r_in, r_c, r_out = 1.0, _PENRO_UNLISTED_CLOUD_RATES[1], _PENRO_UNLISTED_CLOUD_RATES[2]
+    if r_in <= 0:
+        r_in, r_c, r_out = 1.0, _PENRO_UNLISTED_CLOUD_RATES[1], _PENRO_UNLISTED_CLOUD_RATES[2]
+    return [1.0, r_c / r_in if r_c > 0 else _PENRO_UNLISTED_CLOUD_RATES[1], r_out / r_in]
+
+
+def _penro_l3_rates(rates: Any, preset: str) -> list[float]:
+    """L3-clamped relative rates: c* = min(c, 0.10), o* = max(o, 50*c*) (paper-v1: no clamp)."""
+    rel = _penro_relative_rates(rates)
+    if _resolve_penro_preset(preset) == "paper-v1":
+        return rel
+    c_star = min(rel[1], 0.10)
+    return [rel[0], c_star, max(rel[2], 50 * c_star)]
+
+
+def compute_fixed_compaction_cost(
+    rates: Any, cache_write_multiplier: float, input_after: int,
+    compact_output_tokens: int, suffix_rewrite_tokens: int, preset: str = "latest",
+) -> int:
+    """Cache-equivalent cost of one compaction turn + suffix KV rewrite."""
+    rel = _penro_l3_rates(rates, preset)
+    k_out = rel[2] / rel[1]
+    k_rewrite = max(0.0, (rel[0] * float(cache_write_multiplier) - rel[1]) / rel[1])
+    return max(1, round(max(0, input_after) + k_out * compact_output_tokens + k_rewrite * suffix_rewrite_tokens))
+
+
+def compute_rework_cost(
+    rates: Any, cache_write_multiplier: float, latest_tokens: int,
+    item_tokens: int = 0, preset: str = "latest",
+) -> int:
+    """Cache-equivalent cost of one re-read round trip (plus reloading itemTokens)."""
+    rel = _penro_l3_rates(rates, preset)
+    k_out = rel[2] / rel[1]
+    k_in = (rel[0] * float(cache_write_multiplier)) / rel[1]
+    k_rewrite = max(0.0, k_in - 1)
+    return max(1, round(
+        max(0, latest_tokens) + k_out * 350 + k_rewrite * 400 + k_in * max(0, item_tokens)
+    ))
+
+
+def economic_occupancy_floor(usable_window: int) -> int:
+    return min(int(0.45 * usable_window), 96000, 16000 + int(0.08 * usable_window))
+
+
+def min_economic_relief(usable_window: int) -> int:
+    return min(int(0.20 * usable_window), max(12000, min(32000, int(0.04 * usable_window))))
+
+
+def resolve_penro_lambda(
+    model: Any, *, override: Any = None, preset: str = "latest",
+    hysteresis: Any = None, regime: str = "", uncached_observed: bool = False,
+) -> tuple[float, float, bool]:
+    """Model-tier lambda (upstream resolveModelConservatism); returns (lambda, hysteresis, fidelityContract).
+
+    Numeric override (existing fold_conservatism) wins; paper-v1 forces lambda=1.
+    Light names (flash/lite/mini/haiku/nano/small, deepseek+flash) -> 2; unlisted_cloud -> 2 (3 if uncached observed).
+    """
+    hyst = _safe_float(hysteresis, 2.0) if hysteresis is not None else 2.0
+    if hyst <= 0:
+        hyst = 2.0
+    if _resolve_penro_preset(preset) == "paper-v1":
+        return 1.0, hyst, False
+    if isinstance(override, (int, float)) and not isinstance(override, bool) and override > 0:
+        return float(override), hyst, float(override) >= 2
+    if regime == "unlisted_cloud":
+        return (3.0 if uncached_observed else 2.0), hyst, True
+    name = str(model or "")
+    light = bool(re.search(r"\b(?:flash|lite|mini|haiku|nano|small)\b", name, re.IGNORECASE)
+                 or (re.search(r"deepseek", name, re.IGNORECASE) and re.search(r"flash", name, re.IGNORECASE)))
+    return (2.0 if light else 1.0), hyst, light
+
+
+class PenroEstimator:
+    """Bounded cold-start & online-adaptive estimators (upstream SessionEstimators)."""
+
+    INIT_TAU = 10.0
+    TAU_MIN, TAU_MAX, TAU_MAX_STEP_DELTA, TAU_ALPHA = 4.0, 40.0, 8.0, 0.25
+    ARCHIVE_MISS_BOOST, ARCHIVE_FEEDBACK_DECAY = 1.35, 0.9
+    INIT_DELTAS = [480, 915, 1584, 2024]
+    DELTA_WINDOW_LEN = 20
+    OFFLOAD_ALPHA, OFFLOAD_BETA, OFFLOAD_MAX_N, OFFLOAD_Q_MAX = 1.0, 9.0, 20, 0.85
+    INIT_COMPACT_OUT, COMPACT_OUT_MIN, COMPACT_OUT_MAX = 1000.0, 300.0, 4500.0
+    INIT_SUMMARY_RATIO, SUMMARY_RATIO_MIN, SUMMARY_RATIO_MAX = 0.08, 0.03, 0.35
+    INIT_FOLD_RATIO, FOLD_RATIO_MIN, FOLD_RATIO_MAX = 0.4, 0.15, 0.7
+    RATIO_ALPHA = 0.3
+    MAX_CARRY_STEPS = 128
+    DEFAULT_READ_HARD_CAP = 12000
+
+    def __init__(self, preset: str = "latest") -> None:
+        self.preset = _resolve_penro_preset(preset)
+        self.paper = self.preset == "paper-v1"
+        self.experimental = self.preset == "experimental"
+        self.tau = self.INIT_TAU
+        self.base_tau = self.INIT_TAU
+        self.deltas: list[int] = list(self.INIT_DELTAS)
+        self.offload_alpha = self.OFFLOAD_ALPHA
+        self.offload_beta = self.OFFLOAD_BETA
+        self.ewma_compact_out = self.INIT_COMPACT_OUT
+        self.ewma_summary_ratio = self.INIT_SUMMARY_RATIO
+        self.ewma_fold_ratio = self.INIT_FOLD_RATIO
+        self.prev_latest: int | None = None
+        self.stage_calls = 0
+        self.done_compactions = 0
+        self.archive_misses = 0.0
+        self.missed_this_turn = False
+        self.mixed_ratio = self.INIT_FOLD_RATIO
+        self.carry_steps = 10.0
+        self.interval_steps = 0
+        self.offload_discounts = 0
+        # Rent buckets (cache-equivalent savedTokens accrued per pool).
+        self.rent_done = 0.0
+        self.rent_active = 0.0
+        self.rent_summary = 0.0
+        self.rent_mixed = 0.0
+
+    # -- persistence ---------------------------------------------------------
+    def to_state(self) -> dict[str, Any]:
+        return {
+            "preset": self.preset,
+            "tau": self.tau, "base_tau": self.base_tau,
+            "deltas": list(self.deltas),
+            "offload_alpha": self.offload_alpha, "offload_beta": self.offload_beta,
+            "ewma_compact_out": self.ewma_compact_out,
+            "ewma_summary_ratio": self.ewma_summary_ratio,
+            "ewma_fold_ratio": self.ewma_fold_ratio,
+            "prev_latest": self.prev_latest,
+            "stage_calls": self.stage_calls,
+            "done_compactions": self.done_compactions,
+            "archive_misses": self.archive_misses,
+            "missed_this_turn": self.missed_this_turn,
+            "mixed_ratio": self.mixed_ratio,
+            "carry_steps": self.carry_steps,
+            "interval_steps": self.interval_steps,
+            "offload_discounts": self.offload_discounts,
+            "rent_done": self.rent_done, "rent_active": self.rent_active,
+            "rent_summary": self.rent_summary, "rent_mixed": self.rent_mixed,
+        }
+
+    @classmethod
+    def from_state(cls, state: Any, *, preset: str = "latest") -> "PenroEstimator":
+        est = cls(preset if preset else "latest")
+        if not isinstance(state, dict):
+            return est
+        est.tau = _penro_clamp(_safe_float(state.get("tau"), est.tau), cls.TAU_MIN, cls.TAU_MAX)
+        est.base_tau = _penro_clamp(_safe_float(state.get("base_tau"), est.base_tau), cls.TAU_MIN, cls.TAU_MAX)
+        if isinstance(state.get("deltas"), list):
+            est.deltas = [_safe_int(d, 0) for d in state["deltas"] if _safe_int(d, 0) > 0][-cls.DELTA_WINDOW_LEN:] or list(cls.INIT_DELTAS)
+        est.offload_alpha = max(0.0, _safe_float(state.get("offload_alpha"), est.offload_alpha))
+        est.offload_beta = max(0.0, _safe_float(state.get("offload_beta"), est.offload_beta))
+        est.ewma_compact_out = _penro_clamp(_safe_float(state.get("ewma_compact_out"), est.ewma_compact_out), cls.COMPACT_OUT_MIN, cls.COMPACT_OUT_MAX)
+        est.ewma_summary_ratio = _penro_clamp(_safe_float(state.get("ewma_summary_ratio"), est.ewma_summary_ratio), cls.SUMMARY_RATIO_MIN, cls.SUMMARY_RATIO_MAX)
+        est.ewma_fold_ratio = _penro_clamp(_safe_float(state.get("ewma_fold_ratio"), est.ewma_fold_ratio), cls.FOLD_RATIO_MIN, 2.0)
+        prev = state.get("prev_latest")
+        est.prev_latest = _safe_int(prev, 0) if prev is not None else None
+        est.stage_calls = max(0, _safe_int(state.get("stage_calls"), 0))
+        est.done_compactions = max(0.0, _safe_float(state.get("done_compactions"), 0.0))
+        est.archive_misses = max(0.0, _safe_float(state.get("archive_misses"), 0.0))
+        est.missed_this_turn = bool(state.get("missed_this_turn"))
+        est.mixed_ratio = _safe_float(state.get("mixed_ratio"), est.mixed_ratio)
+        est.carry_steps = max(0.0, _safe_float(state.get("carry_steps"), est.carry_steps))
+        est.interval_steps = max(0, _safe_int(state.get("interval_steps"), 0))
+        est.offload_discounts = max(0, _safe_int(state.get("offload_discounts"), 0))
+        est.rent_done = max(0.0, _safe_float(state.get("rent_done"), 0.0))
+        est.rent_active = max(0.0, _safe_float(state.get("rent_active"), 0.0))
+        est.rent_summary = max(0.0, _safe_float(state.get("rent_summary"), 0.0))
+        est.rent_mixed = max(0.0, _safe_float(state.get("rent_mixed"), 0.0))
+        return est
+
+    # -- getters -------------------------------------------------------------
+    def get_carry_steps(self) -> int:
+        return round(self.carry_steps) if self.experimental else round(self.tau)
+
+    def get_done_miss_rate(self) -> float:
+        if self.experimental:
+            return min(3.0, self.archive_misses / max(1.0, self.done_compactions))
+        if self.archive_misses == 0:
+            return 0.0
+        return min(3.0, self.archive_misses / min(4.0, max(1.0, self.done_compactions)))
+
+    def get_offload_prior(self) -> float:
+        total = self.offload_alpha + self.offload_beta
+        raw = self.offload_alpha / total if total > 0 else 0.1
+        floor = 1.0 / (min(self.OFFLOAD_MAX_N, total) + 2)
+        return _penro_clamp(max(raw, floor), floor, self.OFFLOAD_Q_MAX)
+
+    def get_step_stats(self) -> dict[str, float]:
+        sorted_d = sorted(self.deltas) or [0]
+        n = len(sorted_d)
+        return {
+            "gMean": sum(sorted_d) / n,
+            "gP90": float(sorted_d[min(n - 1, int(0.9 * n))]),
+            "gMax": float(sorted_d[-1]),
+        }
+
+    def braking_margin(self, usable_window: int, read_hard_cap: int) -> int:
+        stats = self.get_step_stats()
+        win_cap = max(1, round(0.35 * usable_window))
+        upper = min(win_cap, 2 * read_hard_cap)
+        lower = min(upper, read_hard_cap)
+        raw = max(round(2 * stats["gP90"]), stats["gMax"]) + 400
+        return int(_penro_clamp(raw, lower, upper))
+
+    def expected_summary_out(self, removed_tokens: int) -> int:
+        return min(self.COMPACT_OUT_MAX, round(removed_tokens * self.ewma_summary_ratio))
+
+    def expected_fold_out(self, summary_tokens: int, mixed: bool = False) -> int:
+        ratio = self.mixed_ratio if (mixed and not self.paper) else self.ewma_fold_ratio
+        return min(4500, round(summary_tokens * ratio))
+
+    # -- online updates ------------------------------------------------------
+    def on_user_turn(self) -> None:
+        if self.experimental:
+            if not self.missed_this_turn:
+                self.tau = self.base_tau + (self.tau - self.base_tau) * self.ARCHIVE_FEEDBACK_DECAY
+            self.decay_feedback()
+        self.stage_calls = 0
+        self.missed_this_turn = False
+        self.rent_active = 0.0
+
+    def decay_feedback(self) -> None:
+        self.archive_misses *= self.ARCHIVE_FEEDBACK_DECAY
+        self.done_compactions *= self.ARCHIVE_FEEDBACK_DECAY
+
+    def reset_step_baseline(self) -> None:
+        self.prev_latest = None
+
+    def observe_step(self, latest_tokens: int, read_hard_cap: int) -> None:
+        self.interval_steps += 1
+        self.stage_calls += 1
+        if self.prev_latest is not None:
+            delta = latest_tokens - self.prev_latest
+            if delta > 0:
+                self.deltas.append(min(read_hard_cap, delta))
+                if len(self.deltas) > self.DELTA_WINDOW_LEN:
+                    self.deltas.pop(0)
+        self.prev_latest = latest_tokens
+
+    def observe_reuse(self, distance_steps: int, is_archive_miss: bool = False) -> bool:
+        if is_archive_miss:
+            if self.experimental and self.missed_this_turn:
+                return False
+            self.missed_this_turn = True
+            self.archive_misses += 1
+        if distance_steps <= 0:
+            return True
+        stage_bounded = distance_steps if is_archive_miss or self.stage_calls <= 0 else min(distance_steps, self.stage_calls)
+        winsorized = min(self.TAU_MAX, stage_bounded)
+        mapped = winsorized / 0.6931471805599453  # ln(2)
+        target = self.tau * self.ARCHIVE_MISS_BOOST if is_archive_miss else mapped
+        raw_next = self.TAU_ALPHA * target + (1 - self.TAU_ALPHA) * self.tau
+        damped = _penro_clamp(raw_next - self.tau, -self.TAU_MAX_STEP_DELTA, self.TAU_MAX_STEP_DELTA)
+        self.tau = _penro_clamp(self.tau + damped, self.TAU_MIN, self.TAU_MAX)
+        if not is_archive_miss:
+            raw_base = self.TAU_ALPHA * mapped + (1 - self.TAU_ALPHA) * self.base_tau
+            base_delta = _penro_clamp(raw_base - self.base_tau, -self.TAU_MAX_STEP_DELTA, self.TAU_MAX_STEP_DELTA)
+            self.base_tau = _penro_clamp(self.base_tau + base_delta, self.TAU_MIN, self.TAU_MAX)
+        return True
+
+    def observe_offload(self, reread: bool) -> None:
+        total = self.offload_alpha + self.offload_beta
+        if total + 1 > self.OFFLOAD_MAX_N:
+            scale = (self.OFFLOAD_MAX_N - 1) / total
+            if self.experimental:
+                self.offload_discounts += 1
+            self.offload_alpha *= scale
+            self.offload_beta *= scale
+        if reread:
+            self.offload_alpha += 1
+        else:
+            self.offload_beta += 1
+
+    def register_offload(self) -> int | None:
+        if not self.experimental:
+            return None
+        self.observe_offload(False)
+        return self.offload_discounts
+
+    def register_reread(self, registered_at: int | None = None) -> None:
+        if not self.experimental:
+            return
+        if registered_at is None:
+            registered_at = self.offload_discounts
+        if not isinstance(registered_at, (int, float)) or registered_at > self.offload_discounts:
+            return
+        weight = min(self.offload_beta, ((self.OFFLOAD_MAX_N - 1) / self.OFFLOAD_MAX_N) ** (self.offload_discounts - registered_at))
+        self.offload_beta -= weight
+        self.offload_alpha += weight
+
+    def observe_compaction(self, obs: dict[str, Any]) -> None:
+        if self.experimental and self.interval_steps > 0:
+            self.carry_steps = 0.7 * self.carry_steps + 0.3 * min(self.MAX_CARRY_STEPS, self.interval_steps)
+            self.interval_steps = 0
+        removed = _safe_int(obs.get("removedTokens"), 0)
+        summary = _safe_int(obs.get("summaryTokens"), 0)
+        kind = str(obs.get("kind") or "")
+        pool = obs.get("pool")
+        if (removed != 0 or summary != 0) and (pool == "done" or (kind == "append" and not pool)):
+            if self.experimental:
+                self.decay_feedback()
+            self.done_compactions += 1
+        out_tok = _safe_int(obs.get("compactionOutputTokens", summary), 0)
+        if kind != "delete" and out_tok > 0 and not (not self.paper and kind == "fold"):
+            clamped_out = _penro_clamp(out_tok, self.COMPACT_OUT_MIN, self.COMPACT_OUT_MAX)
+            self.ewma_compact_out = _penro_clamp(
+                self.RATIO_ALPHA * clamped_out + (1 - self.RATIO_ALPHA) * self.ewma_compact_out,
+                self.COMPACT_OUT_MIN, self.COMPACT_OUT_MAX,
+            )
+        if kind != "delete" and removed > 0 and summary > 0:
+            ratio = summary / removed
+            if kind == "fold":
+                mixed = pool in ("active", "done")
+                summaries = _safe_float(obs.get("removedSummaryTokens"), removed / 2 if mixed else float(removed))
+                if not self.paper and 0 < summaries < removed:
+                    incremental = summary - self.expected_summary_out(removed - int(summaries))
+                    self.mixed_ratio += self.RATIO_ALPHA * (_penro_clamp(incremental / summaries, 0, 2) - self.mixed_ratio)
+                    return
+                upper = 2.0 if self.experimental else self.FOLD_RATIO_MAX
+                clamped = _penro_clamp(ratio, self.FOLD_RATIO_MIN, upper)
+                self.ewma_fold_ratio = _penro_clamp(
+                    self.RATIO_ALPHA * clamped + (1 - self.RATIO_ALPHA) * self.ewma_fold_ratio,
+                    self.FOLD_RATIO_MIN, upper,
+                )
+            else:
+                clamped = _penro_clamp(ratio, self.SUMMARY_RATIO_MIN, self.SUMMARY_RATIO_MAX)
+                self.ewma_summary_ratio = _penro_clamp(
+                    self.RATIO_ALPHA * clamped + (1 - self.RATIO_ALPHA) * self.ewma_summary_ratio,
+                    self.SUMMARY_RATIO_MIN, self.SUMMARY_RATIO_MAX,
+                )
+
+
+def penro_decide(
+    est: PenroEstimator, inventory: dict[str, Any], *, latest: int, usable: int,
+    rates: Any, cache_write_multiplier: float = 1.0, preset: str = "latest",
+    lam: float = 1.0, hysteresis: float = 2.0, cliff: int | None = None,
+    cliff_mult: float = 2.0, freeze_rent: bool = False, quiet: bool = False,
+    read_hard_cap: int = 12000, allow_urgent: bool = True,
+    min_relief_override: int | None = None,
+) -> dict[str, Any]:
+    """Rate-based L3 decision (upstream PolicyController.decide, inventory = group dicts).
+
+    inventory: {"done": [nodes], "active": [nodes], "summaries": [nodes],
+                "post_done_non_work": int, "post_summary_suffix": int}
+    Each node is a group dict with at least "tokens". Rent accrues into est on
+    every call (frozen while freeze_rent/quiet). Returns mode in
+    none|done|active|fold|cliff plus selected node lists and cost diagnostics.
+    """
+    preset = _resolve_penro_preset(preset)
+    est.observe_step(latest, read_hard_cap)
+    done_nodes = list(inventory.get("done") or [])
+    active_nodes = list(inventory.get("active") or [])
+    summary_nodes = list(inventory.get("summaries") or [])
+    completed_tokens = sum(_safe_int(n.get("tokens"), 0) for n in done_nodes)
+    active_total = sum(_safe_int(n.get("tokens"), 0) for n in active_nodes)
+    summary_tokens = sum(_safe_int(n.get("tokens"), 0) for n in summary_nodes)
+    tau = est.tau
+    stats = est.get_step_stats()
+    braking = est.braking_margin(usable, read_hard_cap) if usable > 0 else 0
+    rel = _penro_l3_rates(rates, preset)
+    k_in_reload = (rel[0] * cache_write_multiplier) / rel[1]
+    k_rewrite_rate = max(0.0, k_in_reload - 1)
+
+    # Global prefix optimum k*: argmax_k [tau*(1-summaryRatio)*D(k) - E_rework(k)].
+    best_k, best_val, expected_rework_active = 0, 0.0, 0.0
+    cum_d = cum_q = cum_reload = 0.0
+    n_act = len(active_nodes)
+    for k in range(1, n_act):  # keep the newest active node protected
+        node = active_nodes[k - 1]
+        steps_ago = n_act - k
+        q = 2.718281828459045 ** (-steps_ago / tau) if tau > 0 else 0.0
+        cum_d += _safe_int(node.get("tokens"), 0)
+        cum_q += q
+        cum_reload += q * min(_safe_int(node.get("tokens"), 0), read_hard_cap)
+        k_rt_base = compute_rework_cost(rates, cache_write_multiplier, max(0, latest - int(cum_d)), 0, preset)
+        e_rework = min(1.0, cum_q) * k_rt_base + (k_in_reload + tau) * cum_reload
+        val = tau * cum_d * (1 - est.ewma_summary_ratio) - e_rework
+        if val > best_val:
+            best_val, best_k, expected_rework_active = val, k, e_rework
+    active_older = active_nodes[:best_k]
+    protected = active_nodes[best_k:]
+    active_older_tokens = sum(_safe_int(n.get("tokens"), 0) for n in active_older)
+    protected_tokens = active_total - active_older_tokens
+
+    net_done = max(0, completed_tokens - est.expected_summary_out(completed_tokens))
+    net_active_only = max(0, active_older_tokens - est.expected_summary_out(active_older_tokens))
+    done_and_older = completed_tokens + active_older_tokens
+    net_done_and_older = max(0, done_and_older - est.expected_summary_out(done_and_older))
+    fold_out = est.expected_fold_out(summary_tokens)
+    net_fold = summary_tokens - fold_out
+    incremental_out = est.expected_fold_out(summary_tokens, mixed=True) if preset != "paper-v1" else max(0, fold_out - round(est.ewma_compact_out))
+    mixed_net = summary_tokens - incremental_out if preset != "paper-v1" else net_fold
+
+    def _rent(saved: int) -> int:
+        return 0 if freeze_rent or saved <= 0 else int(saved)  # rentCost = savedTokens (cache-equivalent)
+
+    done_rent, active_rent, fold_rent = _rent(net_done), _rent(net_active_only), _rent(net_fold)
+    mixed_rent = fold_rent if mixed_net == net_fold else _rent(mixed_net)
+    est.rent_done += done_rent
+    est.rent_active += active_rent
+    if len(summary_nodes) >= 2:
+        est.rent_summary += fold_rent
+        est.rent_mixed += mixed_rent
+    else:
+        est.rent_summary = 0.0
+        est.rent_mixed = 0.0
+
+    compact_out = round(est.ewma_compact_out)
+    suffix_done = 600 + _safe_int(inventory.get("post_done_non_work"), 0) + active_total
+    suffix_active = 600 + protected_tokens
+    c_fix_done = compute_fixed_compaction_cost(rates, cache_write_multiplier, latest, compact_out, suffix_done, preset)
+    c_fix_active_all = compute_fixed_compaction_cost(rates, cache_write_multiplier, latest, compact_out, suffix_active, preset)
+    c_fix_fold = lam * compute_fixed_compaction_cost(
+        rates, cache_write_multiplier, latest, fold_out,
+        600 + _safe_int(inventory.get("post_summary_suffix"), 0), preset)
+    max_payback = max(20, round(3 * tau))
+    active_total_cost = lam * (c_fix_active_all + round(expected_rework_active))
+    done_miss_rate = est.get_done_miss_rate()
+
+    def _done_rework(removed: int) -> int:
+        if done_miss_rate <= 0:
+            return 0
+        return round(done_miss_rate * compute_rework_cost(
+            rates, cache_write_multiplier, max(0, latest - removed), 1000, preset))
+
+    done_total_cost = lam * (c_fix_done + _done_rework(completed_tokens))
+    done_payback = max(20, round(3 * est.base_tau))
+    combined_rent = active_rent + done_rent  # rentCost identity: pooled per-step rent
+    paper = preset == "paper-v1"
+    cooldown = freeze_rent or quiet
+    economic_ready = (not cooldown) and (paper or (usable > 0 and latest >= economic_occupancy_floor(usable)))
+    min_relief = 0 if paper else (min_relief_override if min_relief_override is not None
+                                   else (min_economic_relief(usable) if usable > 0 else 0))
+    active_ready = economic_ready and active_older_tokens > 0 and net_done_and_older > 0 and net_done_and_older >= min_relief
+    done_due = (economic_ready and net_done > 0 and net_done >= min_relief
+                and est.rent_done >= done_total_cost and done_rent * done_payback >= done_total_cost)
+    active_due = (active_ready and est.rent_active >= hysteresis * active_total_cost
+                  and combined_rent * max_payback >= active_total_cost)
+    fold_due = (economic_ready and len(summary_nodes) >= 2 and net_fold > 0
+                and (net_fold >= min_relief or (len(summary_nodes) >= 4 and net_fold >= 4000))
+                and est.rent_summary >= c_fix_fold and fold_rent * max_payback >= c_fix_fold)
+
+    def _can_piggyback(deleted_work_tokens: int, work_suffix_with_text: int) -> bool:
+        if len(summary_nodes) < 2 or mixed_net <= 0:
+            return False
+        work_node_suffix = max(0, work_suffix_with_text - 600)
+        extra_rewrite = max(0, _safe_int(inventory.get("post_summary_suffix"), 0) - deleted_work_tokens - work_node_suffix)
+        delta_cost = round((rel[2] / rel[1]) * incremental_out + k_rewrite_rate * extra_rewrite)
+        return est.rent_mixed >= lam * max(1, delta_cost)
+
+    cliff_headroom = (cliff - latest) if cliff is not None else None
+    cliff_eligible = (not quiet and cliff is not None and usable > 0 and cliff < usable
+                      and cliff_mult > 1 and cliff_headroom is not None and cliff_headroom <= braking)
+
+    def _try_cliff(net: int, cost: float) -> bool:
+        if net <= 0 or cliff is None or cliff_headroom is None:
+            return False
+        sub_cliff_saved = max(0, min(net, cliff - (latest - net)))
+        return sub_cliff_saved > 0 and (sub_cliff_saved / max(1.0, stats["gMean"])) * latest * (cliff_mult - 1) >= cost
+
+    mode, selected, piggyback = "none", [], False
+    if cliff_eligible and cliff is not None:
+        if _try_cliff(net_done, lam * c_fix_done):
+            mode, selected = "cliff", done_nodes
+        elif _try_cliff(net_done_and_older, active_total_cost):
+            mode, selected = "cliff", done_nodes + active_older
+        elif len(summary_nodes) >= 2 and _try_cliff(net_fold, c_fix_fold):
+            mode, selected = "fold", summary_nodes
+    if mode == "none":
+        if done_due:
+            mode, selected = "done", done_nodes
+            piggyback = _can_piggyback(completed_tokens, suffix_done)
+        elif active_due:
+            mode, selected = "active", done_nodes + active_older
+            piggyback = _can_piggyback(done_and_older, suffix_active)
+        elif fold_due:
+            mode, selected = "fold", summary_nodes
+
+    return {
+        "mode": mode,
+        "selected": selected,
+        "piggyback_fold": bool(piggyback),
+        "done_due": done_due, "active_due": active_due, "fold_due": fold_due,
+        "cliff_eligible": cliff_eligible,
+        "best_k": best_k, "expected_rework_active": expected_rework_active,
+        "tau": tau, "base_tau": est.base_tau,
+        "braking_margin": braking, "step_stats": stats,
+        "net_done": net_done, "net_active_only": net_active_only,
+        "net_done_and_older": net_done_and_older, "net_fold": net_fold,
+        "c_fix_done": c_fix_done, "c_fix_active_all": c_fix_active_all, "c_fix_fold": c_fix_fold,
+        "done_total_cost": done_total_cost, "active_total_cost": active_total_cost,
+        "done_payback_calls": done_payback, "max_payback_calls": max_payback,
+        "done_rent": done_rent, "active_rent": active_rent, "fold_rent": fold_rent,
+        "rent_done": est.rent_done, "rent_active": est.rent_active,
+        "rent_summary": est.rent_summary, "rent_mixed": est.rent_mixed,
+        "done_miss_rate": done_miss_rate, "min_relief": min_relief,
+        "economic_ready": economic_ready, "active_older_tokens": active_older_tokens,
+        "protected_tokens": protected_tokens,
+    }
+
+
 class LiveCompactEngine(ContextEngine):
     """Four-layer request-projection context engine implementing Hermes ContextEngine."""
 
@@ -327,6 +956,10 @@ class LiveCompactEngine(ContextEngine):
         self._suspect_l3_call = -10**9
 
         self._grant: dict[str, Any] | None = None
+        self._estimator = PenroEstimator(_resolve_penro_preset(self.config.get("penro_preset")))
+        self._just_compacted = False
+        self._last_user_sig_for_est: str | None = None
+        self._offload_registered_at: dict[str, int] = {}
         self._find_labels: dict[str, dict[str, Any]] = {}
         self._ignore_streak = 0
         self._next_invite_call = 0
@@ -488,6 +1121,7 @@ class LiveCompactEngine(ContextEngine):
                 "spans": spans_payload,
                 "tool_cards": cards,
                 "counters": counters,
+                "estimator": self._estimator.to_state(),
             })
         except Exception:
             logger.debug("live-compact: _save_state skipped", exc_info=True)
@@ -857,6 +1491,9 @@ class LiveCompactEngine(ContextEngine):
                     self.compression_count = _safe_int(counters.get("compression_count"), self.compression_count)
                     self.notice_count = _safe_int(counters.get("notice_count"), self.notice_count)
                     self._q = min(0.6, max(0.03, _safe_float(counters.get("q"), self._q)))
+                if isinstance(st.get("estimator"), dict):
+                    self._estimator = PenroEstimator.from_state(
+                        st["estimator"], preset=_resolve_penro_preset(self.config.get("penro_preset")))
             self._sync_panel_overrides(force=True)
             self._write_panel_status(force=True)
 
@@ -891,6 +1528,10 @@ class LiveCompactEngine(ContextEngine):
             self._ignore_streak = 0
             self._next_invite_call = 0
             self._q = 0.1
+            self._estimator = PenroEstimator(_resolve_penro_preset(self.config.get("penro_preset")))
+            self._just_compacted = False
+            self._last_user_sig_for_est = None
+            self._offload_registered_at = {}
             self._official_backoff_until = 0.0
             self.offload_count = 0
             self.offload_saved_tokens = 0
@@ -1505,6 +2146,8 @@ class LiveCompactEngine(ContextEngine):
             text = store.read_text_archive("fold", aid)
             if text is None:
                 return self._err_json(f"fold archive not found: {aid}")
+            # Model read back a folded archive: archive miss (tau x1.35 target).
+            self._estimator.observe_reuse(1, is_archive_miss=True)
         elif base_target.startswith("cut:"):
             rest = base_target[len("cut:"):]
             aid = safe_segment(rest, "")
@@ -1534,6 +2177,7 @@ class LiveCompactEngine(ContextEngine):
             self._q = min(0.6, max(0.03, self._q + 0.02))
             self._pending_offload_ids.discard(tc_id)
             tc_id_for_feedback = tc_id
+            self._note_offload_reread(tc_id)
         else:
             tc_id = base_target.strip()
             if not tc_id:
@@ -1544,6 +2188,7 @@ class LiveCompactEngine(ContextEngine):
             if tc_id in self._pending_offload_ids or tc_id in self._tool_cards:
                 self._q = min(0.6, max(0.03, self._q + 0.02))
                 self._pending_offload_ids.discard(tc_id)
+                self._note_offload_reread(tc_id)
 
         if is_catalog:
             catalog_lines = []
@@ -1944,6 +2589,16 @@ class LiveCompactEngine(ContextEngine):
         self.l3_fold_count += len(parsed_items)
         self.fold_call_count += 1
         self.l3_saved_tokens += total_saving
+        self._just_compacted = True
+        _removed = sum(item["removed_tokens"] for item in parsed_items)
+        _summary = 0 if any(item["deleted"] for item in parsed_items) else sum(item["card_tokens"] for item in parsed_items)
+        _is_summary_fold = all(str(labels.get(item["start_id"], {}).get("kind") or "") == "summary" for item in parsed_items)
+        self._estimator.observe_compaction({
+            "kind": "fold", "removedTokens": _removed, "summaryTokens": _summary,
+            "pool": "fold" if _is_summary_fold else "done",
+        })
+        self._estimator.rent_done = self._estimator.rent_active = 0.0
+        self._estimator.rent_summary = self._estimator.rent_mixed = 0.0
         self._grant = None
         self._find_labels = {}
         self._ignore_streak = 0
@@ -2157,6 +2812,9 @@ class LiveCompactEngine(ContextEngine):
                 self.offload_count += 1
                 self.offload_saved_tokens += real_saved
                 self._pending_offload_ids.add(tc_id)
+                _registered = self._estimator.register_offload()
+                if _registered is not None:
+                    self._offload_registered_at[tc_id] = _registered
                 new_offloads = True
 
             if new_offloads:
@@ -2769,6 +3427,52 @@ class LiveCompactEngine(ContextEngine):
         out.append(merged)
         return out
 
+    def _note_offload_reread(self, tc_id: str) -> None:
+        """Beta-Binomial q feedback: a re-read of an offloaded output."""
+        if tc_id in self._offload_registered_at:
+            self._estimator.register_reread(self._offload_registered_at.pop(tc_id))
+        else:
+            self._estimator.observe_offload(True)
+
+    def _penro_settings(self) -> dict[str, Any]:
+        preset = _resolve_penro_preset(self.config.get("penro_preset"))
+        rates, cliff, regime = _penro_rate_card(
+            self._model, engine_mode=str(self.config.get("engine_mode") or ""),
+            provider=self._provider)
+        override = self.config.get("fold_conservatism") if "fold_conservatism" in self._explicit_config else None
+        lam, hyst, _fidelity = resolve_penro_lambda(
+            self._model, override=override, preset=preset,
+            hysteresis=self.config.get("active_work_hysteresis"),
+            regime=regime, uncached_observed=False)  # no reliable uncached-pricing signal here
+        return {"preset": preset, "rates": rates, "cliff": cliff, "regime": regime,
+                "lambda": lam, "hysteresis": hyst,
+                "cw": max(0.0, _safe_float(self.config.get("cache_write_multiplier"), 1.0)) or 1.0,
+                "read_hard_cap": max(1, _safe_int(self.config.get("penro_read_hard_cap"), 0) or 12000),
+                "cliff_mult": max(1.0, _safe_float(self.config.get("penro_cliff_mult"), 2.0))}
+
+    def _penro_inventory(self, groups: list[dict[str, Any]], proj: list[dict[str, Any]]) -> dict[str, Any]:
+        done = [g for g in groups if g.get("kind") == "work" and g.get("zone") == "done"]
+        active = [g for g in groups if g.get("kind") == "work" and g.get("zone") == "active"]
+        summaries = [g for g in groups if g.get("kind") == "summary"]
+        post_done = 0
+        if done:
+            try:
+                covered = set()
+                for g in done + active:
+                    covered.update(range(g["start"], g["end"] + 1))
+                post_done = estimate_list_tokens(
+                    [proj[i] for i in range(done[0]["end"] + 1, len(proj)) if i not in covered])
+            except Exception:
+                post_done = 0
+        post_summary = 0
+        if summaries:
+            try:
+                post_summary = estimate_list_tokens(proj[summaries[-1]["end"] + 1:])
+            except Exception:
+                post_summary = 0
+        return {"done": done, "active": active, "summaries": summaries,
+                "post_done_non_work": post_done, "post_summary_suffix": post_summary}
+
     def _maybe_stage_fold_notice(
         self, l1_msgs: list[dict[str, Any]], proj: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
@@ -2779,6 +3483,9 @@ class LiveCompactEngine(ContextEngine):
         if not self._notice_attachable(proj):
             return proj
         user_sig = self._user_signature(l1_msgs)
+        if self._last_user_sig_for_est is not None and self._last_user_sig_for_est != user_sig:
+            self._estimator.on_user_turn()
+        self._last_user_sig_for_est = user_sig
         cooldown_base = max(1, _safe_int(self.config.get("fold_cooldown_calls"), 8))
 
         if self._grant is not None:
@@ -2852,7 +3559,32 @@ class LiveCompactEngine(ContextEngine):
             else:
                 min_relief = self._fold_min_relief(usable)
 
-        if self._retry_grant is not None:
+        penro_decision: dict[str, Any] | None = None
+        penro_settings: dict[str, Any] | None = None
+        if usable > 0 and self._retry_grant is None and not urgent:
+            # Penro rate-based decision (rent accrues every call; frozen after a fold).
+            penro_settings = self._penro_settings()
+            freeze_rent = self._just_compacted or self._call_idx < self._post_fold_until
+            self._just_compacted = False
+            penro_decision = penro_decide(
+                self._estimator, self._penro_inventory(groups, proj),
+                latest=_safe_int(press.get("latest"), 0), usable=usable,
+                rates=penro_settings["rates"], cache_write_multiplier=penro_settings["cw"],
+                preset=penro_settings["preset"], lam=penro_settings["lambda"],
+                hysteresis=penro_settings["hysteresis"], cliff=penro_settings["cliff"],
+                cliff_mult=penro_settings["cliff_mult"], freeze_rent=freeze_rent,
+                read_hard_cap=penro_settings["read_hard_cap"],
+                min_relief_override=(_safe_int(self.config.get("min_fold_saving"), 0)
+                                     if "min_fold_saving" in self._explicit_config else None))
+            if penro_decision["mode"] == "none":
+                return proj
+            mode = "econ"
+            base_groups = list(penro_decision["selected"])
+            if penro_decision.get("piggyback_fold"):
+                base_groups = base_groups + [g for g in groups if g.get("kind") == "summary"]
+            if not base_groups:
+                return proj
+        elif self._retry_grant is not None:
             mode = "retry"
             allowed_labels = self._retry_grant.get("labels") or {}
             base_groups = [
@@ -2891,7 +3623,9 @@ class LiveCompactEngine(ContextEngine):
                 runs_ordered[-1].append(g)
 
         best: dict[str, Any] | None = None
-        best_score = -1.0
+        # Penro mode: decide() already gated economics, so take the least-negative
+        # candidate too (rate-based c_fix can exceed saved for every candidate).
+        best_score = float("-inf") if penro_decision is not None else -1.0
         range_summaries: list[tuple[str, str, str, int]] = []
         relief_total = 0
 
@@ -2907,11 +3641,20 @@ class LiveCompactEngine(ContextEngine):
                 saved = max(0, span_tokens - est_card_tok)
                 end_idx = sub[-1]["end"]
                 suffix_tokens = estimate_list_tokens(proj[end_idx + 1:])
-                c_fix = suffix_tokens * rewrite_penalty + est_card_tok * output_ratio * 0.08
-                if mode in ("urgent", "retry"):
-                    passed = saved >= urgent_min_relief  # bypass economics (upstream MIN_URGENT_RELIEF)
+                if penro_decision is not None and penro_settings is not None:
+                    # Rate-based c_fix for scoring; the due decision already gated this offer.
+                    est_card_tok = self._estimator.expected_summary_out(span_tokens)
+                    saved = max(0, span_tokens - est_card_tok)
+                    c_fix = compute_fixed_compaction_cost(
+                        penro_settings["rates"], penro_settings["cw"], _safe_int(press.get("latest"), 0),
+                        est_card_tok, suffix_tokens, penro_settings["preset"])
+                    passed = saved >= min_relief
                 else:
-                    passed = saved >= max(block_min, c_fix * fold_conservatism)
+                    c_fix = suffix_tokens * rewrite_penalty + est_card_tok * output_ratio * 0.08
+                    if mode in ("urgent", "retry"):
+                        passed = saved >= urgent_min_relief  # bypass economics (upstream MIN_URGENT_RELIEF)
+                    else:
+                        passed = saved >= max(block_min, c_fix * fold_conservatism)
                 if not passed:
                     continue
                 score = float(saved) - 0.2 * float(c_fix)
@@ -2929,6 +3672,11 @@ class LiveCompactEngine(ContextEngine):
             return proj
         if mode == "econ" and usable > 0 and relief_total < min_relief:
             return proj
+
+        if penro_decision is not None:
+            # Delivered offer retires the accrued rent it was priced on.
+            self._estimator.rent_done = self._estimator.rent_active = 0.0
+            self._estimator.rent_summary = self._estimator.rent_mixed = 0.0
 
         labels_map = self._groups_to_labels_map(groups)
         self._grant = {

@@ -92,6 +92,8 @@
     ["usable_window_cap", "可用窗口封顶(0=自动)"],
     ["stage_fold", "L3 阶段折叠"],
     ["fold_conservatism", "L3 保守系数"],
+    ["penro_preset", "Penro 预设"],
+    ["active_work_hysteresis", "活跃工作滞后"],
     ["rewrite_penalty_ratio", "L3 后缀重写惩罚"],
     ["min_fold_saving", "L3 最小节省(显式覆盖)"],
     ["fold_cooldown_calls", "L3 冷却调用"],
