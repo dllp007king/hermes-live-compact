@@ -140,6 +140,7 @@ DEFAULTS: dict[str, Any] = {
     "l2_cross_user": False,
     "big_gate": 0,
     "usable_window_cap": 0,  # 0=off; >0 caps usableWindow (upstream penroUsableWindow); L4 threshold stays
+    "output_reserve_tokens": 0,  # 0=off; usable = min(ctx - reserve, threshold line, usable_window_cap); L4 threshold stays
     "stage_fold": True,
     "fold_conservatism": 1.0,
     "rewrite_penalty_ratio": 0.45,
@@ -2237,17 +2238,24 @@ class LiveCompactEngine(ContextEngine):
     # ------------------------------------------------------------------
     def _usable_window(self) -> int:
         tt = _safe_int(self.threshold_tokens, 0)
+        ctx = _safe_int(self.context_length, 0)
         if tt > 0:
             base = tt
         else:
-            ctx = _safe_int(self.context_length, 0)
             base = max(1, int(ctx * float(self.threshold_percent))) if ctx > 0 else 0
+        # Output reserve: usable cannot exceed ctx - output_reserve_tokens. Only applied
+        # when a context length is known and the reserve is positive, so reserve=0 (the
+        # default) and unknown-ctx behaviour are exactly as before. L4 (threshold_tokens)
+        # is untouched; the result is clamped at 0 when the reserve meets/exceeds ctx.
+        reserve = max(0, _safe_int(self.config.get("output_reserve_tokens"), 0))
+        if reserve > 0 and ctx > 0:
+            base = min(base, ctx - reserve)
         # upstream penroUsableWindow: user cap on the usable window. L4 (threshold_tokens) is untouched;
         # L2 start / big_gate / urgent zone / fold economics all move earlier together.
         cap = _safe_int(self.config.get("usable_window_cap"), 0)
         if cap > 0 and base > 0:
             base = min(base, max(1, cap))
-        return base
+        return max(0, base)
 
     def _note_pressure_measurement(self, measured: int) -> None:
         """Feed the per-step token-growth estimator used by the braking margin."""
