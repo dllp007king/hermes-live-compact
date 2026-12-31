@@ -460,6 +460,20 @@ const FALLBACK_DEFAULTS = {
   "shadow_dir": "",
   "shadow_max_mb": 256,
   "restore_raw_for_official": true,
+  "output_reserve_tokens": 0,
+  "max_changes_econ": 4,
+  "max_changes_urgent": 8,
+  "billing_mode": "metered",
+  "local_power_kw": 0.6,
+  "local_kwh_price_usd": 0.085,
+  "local_depreciation_usd_per_hour": 0.56,
+  "local_prefill_tok_s": 2000,
+  "local_decode_tok_s": 80,
+  "cache_read_speed_ratio": 10.0,
+  "cache_write_multiplier": 1.0,
+  "penro_preset": "latest",
+  "active_work_hysteresis": 2.0,
+  "price_overrides": {},
 }
 
 const PARAM_GROUPS = [
@@ -472,6 +486,7 @@ const PARAM_GROUPS = [
       {"key": "threshold_percent", "kind": "float", "label": "L4 触发比例", "hint": "占用窗口的阈值比例，用于计算默认 threshold_tokens（默认 0.8）。", "min": 0.5, "max": 0.98, "step": 0.01},
       {"key": "threshold_tokens", "kind": "int", "label": "L4 绝对阈值", "hint": "显式 token 阈值；>0 时优先于比例。0 = 按比例计算。", "min": 0},
       {"key": "context_length_default", "kind": "int", "label": "默认窗口长度", "hint": "宿主未报告 context_length 时使用的默认值。", "min": 1000, "step": 1000},
+      {"key": "output_reserve_tokens", "kind": "int", "label": "输出预留(token)", "hint": "usableWindow = min(窗口 − 该值, 阈值线, usable_window_cap)；0 = 不预留（保持原行为）。", "min": 0, "step": 1000},
       {"key": "restore_raw_for_official", "kind": "bool", "label": "L4 前还原原文", "hint": "交给官方压缩器前，把工具输出从 L1 归档还原为完整原文。"},
       {"key": "shadow_dir", "kind": "str", "label": "归档目录", "hint": "Shadow 归档根目录；留空使用默认 `<HERMES_HOME>/compaction-spine/shadow`。"},
       {"key": "shadow_max_mb", "kind": "int", "label": "归档容量上限(MB)", "hint": "Shadow 归档目录最大占用；超出后折叠/归档会被拒。", "min": 1},
@@ -527,6 +542,8 @@ const PARAM_GROUPS = [
     desc: "Penro 缓存经济学邀请",
     fields: [
       {"key": "stage_fold", "kind": "bool", "label": "L3 阶段折叠", "hint": "向模型发 <live_compact_notice> 邀请，在当前轮搭车提交自包含摘要。"},
+      {"key": "max_changes_econ", "kind": "int", "label": "常规档单次折叠上限(段)", "hint": "常规（经济）档一次 fold 最多提交的段数（上游 MAX_ECON_FOLD_CHANGES）。", "min": 1, "max": 8},
+      {"key": "max_changes_urgent", "kind": "int", "label": "紧急档单次折叠上限(段)", "hint": "urgent / cliff 档一次 fold 最多提交的段数；retry 继承原档上限（上游 MAX_FOLD_CHANGES）。", "min": 1, "max": 8},
       {"key": "min_fold_saving", "kind": "int", "label": "常规档最小净省", "hint": "显式配置时覆盖窗口比例公式；默认 12000（未显式配置时按 fold_relief_* 自动缩放）。", "min": 0, "step": 500},
       {"key": "fold_conservatism", "kind": "float", "label": "折叠保守度", "hint": "乘在 c_fix 上；越大越难发起邀请。", "min": 0.0, "max": 5.0, "step": 0.05},
       {"key": "penro_preset", "kind": "str", "label": "Penro 预设", "hint": "latest | paper-v1 | experimental：估计器/决策预设（latest 默认）。"},
@@ -563,11 +580,29 @@ const PARAM_GROUPS = [
       {"key": "post_fold_gap_calls", "kind": "int", "label": "折叠后静默期(调用)", "hint": "fold 成功后常规档静默的调用数。", "min": 0},
     ]
   },
+  {
+    id: "penro",
+    title: "计费与 Penro 经济学",
+    desc: "价目 / 本地时间成本 / 预设",
+    fields: [
+      {"key": "billing_mode", "kind": "str", "label": "计费模式", "hint": "枚举：metered（按量计费，默认）/ local（本地时间成本）/ flat（包月，边际价 0）/ auto（自动判定）。"},
+      {"key": "local_power_kw", "kind": "float", "label": "整机功耗", "hint": "本地模型整机功耗，用于把电费折算成 USD/1M。", "min": 0, "step": 0.05},
+      {"key": "local_kwh_price_usd", "kind": "float", "label": "电价($/kWh)", "hint": "每千瓦时电价（美元）。", "min": 0, "step": 0.001},
+      {"key": "local_depreciation_usd_per_hour", "kind": "float", "label": "折旧($/小时)", "hint": "硬件折旧每小时成本（美元），与电费一起构成本地小时成本。", "min": 0, "step": 0.01},
+      {"key": "local_prefill_tok_s", "kind": "int", "label": "本地 prefill 速度", "hint": "本地模型 prefill 吞吐（tok/s），用于时间成本折算。", "min": 0, "step": 100},
+      {"key": "local_decode_tok_s", "kind": "int", "label": "本地 decode 速度", "hint": "本地模型 decode 吞吐（tok/s），用于时间成本折算。", "min": 0, "step": 1},
+      {"key": "cache_read_speed_ratio", "kind": "float", "label": "缓存读速度比", "hint": "缓存读相对 prefill 的速度倍数（S_cr = 该值 × S_pre）。", "min": 0, "step": 0.5},
+      {"key": "cache_write_multiplier", "kind": "float", "label": "缓存写倍率", "hint": "缓存写入成本倍率（kIn = 该值 / c*）。", "min": 0, "step": 0.1},
+      {"key": "penro_preset", "kind": "str", "label": "Penro 预设", "hint": "枚举：latest（默认）/ paper-v1 / experimental。"},
+      {"key": "active_work_hysteresis", "kind": "float", "label": "活跃工作滞回", "hint": "active/done 工作状态切换的滞回阈值（倍数）。", "min": 0, "step": 0.1},
+      {"key": "price_overrides", "kind": "json", "label": "价目覆盖(JSON 对象)", "hint": "JSON 对象：模型名 → [input, cache_read, output]（USD/1M）；{} = 不覆盖，使用内置价目。"},
+    ]
+  },
 ]
 
 // 简介视图只展示这些常用项（其余在「开发者选项」里）
 const SIMPLE_KEYS = new Set([
-  'enabled', 'threshold_percent', 'ingress_offload', 'local_cut', 'stage_fold', 'usable_window_cap'
+  'enabled', 'threshold_percent', 'ingress_offload', 'local_cut', 'stage_fold', 'usable_window_cap', 'billing_mode'
 ])
 
 // 每个参数的展示单位（不是所有项都是 tok）
@@ -580,7 +615,15 @@ const UNIT_BY_KEY = {
   fold_relief_min: 'tok', fold_relief_max: 'tok', fold_min_self_pay: 'tok',
   fold_occupancy_floor: 'tok', fold_occupancy_cap: 'tok', hard_urgent_margin_tokens: 'tok',
   braking_padding_tokens: 'tok', braking_min_tokens: 'tok', braking_max_tokens: 'tok',
-  urgent_min_relief: 'tok',
+  urgent_min_relief: 'tok', output_reserve_tokens: 'tok',
+  // 折叠批次上限（段数）
+  max_changes_econ: '次', max_changes_urgent: '次',
+  // 枚举 / JSON 对象：无单位
+  billing_mode: '', penro_preset: '', price_overrides: '',
+  // 本地时间成本与缓存倍率
+  local_power_kw: 'kW', local_kwh_price_usd: '$', local_depreciation_usd_per_hour: '$',
+  local_prefill_tok_s: 'tok/s', local_decode_tok_s: 'tok/s',
+  cache_read_speed_ratio: '×', cache_write_multiplier: '×', active_work_hysteresis: '×',
   // 比例（0~1）
   threshold_percent: '比例', l2_start_ratio: '比例', l2_start_ratio_cap: '比例',
   fold_occupancy_ratio: '比例', fold_relief_ratio: '比例', fold_relief_cap_ratio: '比例',
@@ -609,9 +652,16 @@ function coerceParam(key, raw) {
   if (!spec) return raw
   if (spec.kind === 'bool') return raw === true || raw === 'true' || raw === 1 || raw === '1'
   if (spec.kind === 'json') {
+    if (raw !== null && typeof raw === 'object' && !Array.isArray(raw)) return { ...raw }
     if (Array.isArray(raw)) return raw.map(x => String(x).trim()).filter(Boolean)
     if (typeof raw === 'string') {
       const t = raw.trim()
+      if (t.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(t)
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed
+        } catch (_) { /* fall through to CSV */ }
+      }
       if (t.startsWith('[')) {
         try {
           const parsed = JSON.parse(t)
@@ -620,7 +670,8 @@ function coerceParam(key, raw) {
       }
       return t.split(/[\n,，]+/).map(x => x.trim()).filter(Boolean)
     }
-    return Array.isArray(FALLBACK_DEFAULTS[key]) ? FALLBACK_DEFAULTS[key].slice() : []
+    const fb = FALLBACK_DEFAULTS[key]
+    return Array.isArray(fb) ? fb.slice() : (fb && typeof fb === 'object' ? { ...fb } : [])
   }
   if (spec.kind === 'str') return raw === undefined || raw === null ? '' : String(raw)
   const n = Number(raw)
@@ -1152,6 +1203,15 @@ function normalizeStatus(dataState) {
   const l2Saved = toNum(st ? st.l2_saved_tokens : (statsMirror.l2 && statsMirror.l2.saved_tokens), 0)
   const l3Count = toNum(st ? st.l3_folds : (statsMirror.l3 && statsMirror.l3.folds), 0)
   const l3Saved = toNum(st ? st.l3_saved_tokens : (statsMirror.l3 && statsMirror.l3.saved_tokens), 0)
+  // l3_fold_calls：fold 工具被接受的调用次数（与 l3_folds 的折叠范围数分开统计）；兼容 l3FoldCalls / fold_calls 拼写
+  const l3FoldCallsRaw = st
+    ? (st.l3_fold_calls !== undefined ? st.l3_fold_calls : st.l3FoldCalls)
+    : (statsMirror.l3 && (statsMirror.l3.fold_calls !== undefined ? statsMirror.l3.fold_calls
+      : (statsMirror.l3.l3_fold_calls !== undefined ? statsMirror.l3.l3_fold_calls : statsMirror.l3.l3FoldCalls)))
+  const l3FoldCalls = toNum(l3FoldCallsRaw, 0)
+  // 状态载荷里才有的展示项：预设 / 计费模式（不在 status 里则不展示）
+  const penroPreset = (st && (st.penro_preset || st.preset)) || ''
+  const billingMode = (st && st.billing_mode) || ''
   const notices = toNum(st ? st.notices_sent : (statsMirror.l3 && statsMirror.l3.notices_sent), 0)
   const l4Count = toNum(st ? st.compression_count : (statsMirror.l4 && statsMirror.l4.compression_count), 0)
 
@@ -1190,6 +1250,9 @@ function normalizeStatus(dataState) {
     l2Saved,
     l3Count,
     l3Saved,
+    l3FoldCalls,
+    penroPreset,
+    billingMode,
     notices,
     l4Count,
     totalSaved: l1Saved + l2Saved + l3Saved,
@@ -1544,6 +1607,24 @@ function OverviewContent({ store, wide }) {
           }),
           s.sessionFallback
             ? jsx('div', { className: 'text-[10px] text-amber-500', children: '当前展示的为最近活跃会话（与当前聚焦 runtime 会话不直接对应）。' })
+            : null,
+          s.penroPreset
+            ? jsxs('div', {
+                className: 'flex items-center justify-between gap-2 text-[11px]',
+                children: [
+                  jsx('span', { className: 'text-muted-foreground shrink-0', children: '预设 (penro_preset)' }),
+                  jsx('span', { className: 'font-medium text-foreground truncate text-right', children: s.penroPreset })
+                ]
+              })
+            : null,
+          s.billingMode
+            ? jsxs('div', {
+                className: 'flex items-center justify-between gap-2 text-[11px]',
+                children: [
+                  jsx('span', { className: 'text-muted-foreground shrink-0', children: '计费模式 (billing_mode)' }),
+                  jsx('span', { className: 'font-medium text-foreground truncate text-right', children: s.billingMode })
+                ]
+              })
             : null
         ]
       }),
@@ -1594,7 +1675,7 @@ function OverviewContent({ store, wide }) {
         children: [
           jsx(StatBox, { title: 'L1 入站归档', count: s.l1Count, saved: s.l1Saved }),
           jsx(StatBox, { title: 'L2 本地小切', count: s.l2Count, saved: s.l2Saved }),
-          jsx(StatBox, { title: 'L3 阶段折叠', count: s.l3Count, saved: s.l3Saved, extra: `折叠邀请 notice：${s.notices} 次` }),
+          jsx(StatBox, { title: 'L3 阶段折叠', count: s.l3Count, saved: s.l3Saved, extra: `折叠调用 l3_fold_calls：${s.l3FoldCalls} 次 · 折叠邀请 notice：${s.notices} 次` }),
           jsx(StatBox, { title: 'L4 官方压缩', count: s.l4Count, extra: 'Hermes 官方压缩器执行' })
         ]
       }),
