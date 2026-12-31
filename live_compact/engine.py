@@ -142,6 +142,8 @@ DEFAULTS: dict[str, Any] = {
     "usable_window_cap": 0,  # 0=off; >0 caps usableWindow (upstream penroUsableWindow); L4 threshold stays
     "output_reserve_tokens": 0,  # 0=off; usable = min(ctx - reserve, threshold line, usable_window_cap); L4 threshold stays
     "stage_fold": True,
+    "max_changes_econ": 4,
+    "max_changes_urgent": 8,
     "fold_conservatism": 1.0,
     "rewrite_penalty_ratio": 0.45,
     "min_fold_saving": 12000,
@@ -1185,7 +1187,8 @@ class LiveCompactEngine(ContextEngine):
                     "changes": {
                         "type": "array",
                         "description": (
-                            "For action=fold: 1-8 disjoint changes. start_id/end_id MUST be g-labels "
+                            "For action=fold: 1-8 disjoint changes, effective cap shown in the "
+                            "invitation (routine 4 / urgent or retry 8). start_id/end_id MUST be g-labels "
                             "copied from the most recent fold invitation or from a fresh find / "
                             "fold:index result; never reuse labels from memory (labels are renumbered "
                             "after every fold or new user turn and stale labels fail as unknown)."
@@ -1327,11 +1330,46 @@ class LiveCompactEngine(ContextEngine):
         ranges.sort(key=lambda r: -r[3])
         return ranges[: max(1, limit)]
 
+    def _cap_value(self, key: str) -> int:
+        """Configured fold-batch cap for ``key``, clamped to >= 1."""
+        return max(1, _safe_int(self.config.get(key), _safe_int(DEFAULTS.get(key), 1)))
+
+    def _fold_max_changes(self, mode: str, *, inherited: Any = None) -> int:
+        """Batch cap for a fold invitation: explicit ``inherited`` wins (retry),
+        otherwise urgent/retry use the urgent cap and routine uses the econ cap."""
+        if inherited is not None:
+            cap = _safe_int(inherited, 0)
+            if cap >= 1:
+                return cap
+        if mode in ("urgent", "retry"):
+            return self._cap_value("max_changes_urgent")
+        return self._cap_value("max_changes_econ")
+
+    def _active_fold_max_changes(self) -> int:
+        """Cap of the most recently issued grant carrying ``max_changes``.
+
+        Falls back to the econ cap when no grant is active (bare ``fold`` calls).
+        """
+        best: tuple[int, int] | None = None  # (issued_call, cap)
+        for grant in (getattr(self, "_grant", None), getattr(self, "_retry_grant", None)):
+            if not isinstance(grant, dict) or grant.get("max_changes") is None:
+                continue
+            cap = _safe_int(grant.get("max_changes"), 0)
+            if cap < 1:
+                continue
+            issued = _safe_int(grant.get("issued_call"), -10**9)
+            if best is None or issued >= best[0]:
+                best = (issued, cap)
+        if best is not None:
+            return best[1]
+        return self._cap_value("max_changes_econ")
+
     def _fold_err(self, msg: str, labels: dict[str, dict[str, Any]] | None = None) -> str:
         """Return error JSON with a concise text 'hint' listing valid labels and end_id examples."""
         if labels is None:
             labels = self._get_labels_for_fold(self._last_l1_msgs) if self._last_l1_msgs else {}
         # A rejected fold earns one immediate scoped follow-up invitation (upstream retry grant).
+        # It inherits the cap of the grant it replaces (active grant, else econ default).
         if labels:
             try:
                 if _parse_bool(self.config.get("fold_retry"), True):
@@ -1339,6 +1377,7 @@ class LiveCompactEngine(ContextEngine):
                         "labels": dict(labels),
                         "issued_call": self._call_idx,
                         "user_sig": self._user_signature(self._last_l1_msgs) if self._last_l1_msgs else "",
+                        "max_changes": self._active_fold_max_changes(),
                     }
             except Exception:
                 pass
@@ -1596,12 +1635,19 @@ class LiveCompactEngine(ContextEngine):
 
         self._find_labels = found_labels
         # A successful scoped find earns one immediate follow-up invitation (upstream retry grant).
+        # Inherit the active grant's cap when one exists; a bare find retry uses the urgent cap.
         if found_labels and _parse_bool(self.config.get("fold_retry"), True):
             try:
+                inherited = None
+                for grant in (getattr(self, "_grant", None), getattr(self, "_retry_grant", None)):
+                    if isinstance(grant, dict) and grant.get("max_changes") is not None:
+                        inherited = grant.get("max_changes")
+                        break
                 self._retry_grant = {
                     "labels": dict(found_labels),
                     "issued_call": self._call_idx,
                     "user_sig": self._user_signature(self._last_l1_msgs) if self._last_l1_msgs else "",
+                    "max_changes": self._fold_max_changes("retry", inherited=inherited),
                 }
             except Exception:
                 pass
@@ -1638,10 +1684,18 @@ class LiveCompactEngine(ContextEngine):
                     entry["override"] = args.get("override")
                 raw_changes = [entry]
             else:
-                return self._fold_err("changes (1-8 items) or top-level start_id is required")
+                return self._fold_err(
+                    f"changes (1-{self._active_fold_max_changes()} items) or top-level start_id is required"
+                )
 
-        if not isinstance(raw_changes, list) or not (1 <= len(raw_changes) <= 8):
-            return self._fold_err("changes must be a list of 1 to 8 items")
+        cap = self._active_fold_max_changes()
+        if not isinstance(raw_changes, list) or not (1 <= len(raw_changes) <= cap):
+            if isinstance(raw_changes, list) and len(raw_changes) > cap:
+                return self._fold_err(
+                    f"changes has {len(raw_changes)} items, exceeding the active fold cap of {cap} "
+                    f"(max_changes); split into batches of at most {cap} changes"
+                )
+            return self._fold_err(f"changes must be a list of 1 to {cap} items")
 
         l1 = self._get_l1_for_ops(raw_msgs)
         if not l1:
@@ -2869,6 +2923,11 @@ class LiveCompactEngine(ContextEngine):
             "emits": 1,
             "urgent": urgent,
             "mode": mode,
+            # Retry inherits the cap of the retry grant it replaces; urgent/retry
+            # default to the urgent cap, routine to the econ cap.
+            "max_changes": self._fold_max_changes(
+                mode, inherited=(rg or {}).get("max_changes") if mode == "retry" else None
+            ),
         }
 
         rec_a = best["first"]["label"]
@@ -2908,7 +2967,7 @@ class LiveCompactEngine(ContextEngine):
             + "\n\n请单独调用 live_compact_context 工具（不要与其它工具并发混调）:\n"
             f'action="fold", changes=[{{"start_id":"{rec_a}","end_id":"{rec_b}",'
             '"text":"你的自包含摘要"}]\n'
-            "规则：一次提交 1~8 个 changes；start_id/end_id 填上面的 g 标签（单段可只写 start_id，"
+            f'规则：一次提交 1~{self._grant["max_changes"]} 个 changes；start_id/end_id 填上面的 g 标签（单段可只写 start_id，'
             '也支持 start_id="g0003..g0008"）；text 设为 null 表示可逆删除该区间（归档后只留指针占位）。\n'
             "摘要必须保留精确名称、路径、数字、未解决错误和下一步。定位旧细节可先 action=\"find\", queries=[...]。\n"
             + ignore_line
